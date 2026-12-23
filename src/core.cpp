@@ -55,7 +55,6 @@ std::optional<std::string> validate_budget(const Budget& b) noexcept {
         if (b.soft_capacity.has_value() && *b.soft_capacity != 0) {
             return "soft capacity set but no hard capacity";
         }
-        return std::nullopt;
     }
     if (b.soft_capacity.has_value() && *b.soft_capacity > b.hard_capacity) {
         return "soft capacity exceeds hard capacity";
@@ -206,8 +205,9 @@ PressureScore score_domain(double utilization, bool governed, double free_fracti
     };
     double num = 0.0, den = 0.0;
     for (int i = 0; i < 7; ++i) {
-        num += weights[i] * comps[i];
-        den += weights[i];
+        // Weights may be as large as a double goes; an eighth of each keeps the sums finite.
+        num += weights[i] / 8.0 * comps[i];
+        den += weights[i] / 8.0;
     }
     s.value = den > 0.0 ? clamp01(num / den) : 0.0;
     return s;
@@ -435,13 +435,16 @@ bool Subscription::push(const PressureEvent& e, std::uint64_t* lost) {
     return true;
 }
 
-void Subscription::set_max_queue(std::size_t max_queue) {
+std::uint64_t Subscription::set_max_queue(std::size_t max_queue) {
     std::lock_guard<std::mutex> lk(mutex_);
     max_queue_ = max_queue;
+    std::uint64_t lost = 0;
     while (queue_.size() > max_queue_) {
         queue_.pop_front();
-        if (!callback_) ++dropped_;
+        if (!callback_) ++lost;
     }
+    dropped_ += lost;
+    return lost;
 }
 
 bool Subscription::try_pop(PressureEvent& out) {
@@ -504,7 +507,9 @@ SnapshotDiff diff_snapshots(const Snapshot& a, const Snapshot& b) {
         const DomainState& pa = *it->second;
         if (pa.level != s.level) d.level_changed.push_back(s.id);
         if (!(pa.budget == s.budget)) d.budget_changed.push_back(s.id.to_hex());
-        if (pa.budget.reserve_bytes() != s.budget.reserve_bytes()) d.reserve_changed.push_back(s.id);
+        // The same total can be held for another purpose.
+        if (pa.budget.emergency_reserve_bytes != s.budget.emergency_reserve_bytes ||
+            pa.budget.reserves != s.budget.reserves) d.reserve_changed.push_back(s.id);
     }
     d.aggregate_changed = a.aggregate_level != b.aggregate_level ||
                           std::fabs(a.aggregate_score - b.aggregate_score) >= kMaterialScoreChange;

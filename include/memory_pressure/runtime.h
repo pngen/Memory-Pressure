@@ -112,6 +112,8 @@ private:
         std::uint64_t peak_level_rank = 0;
         HysteresisState hysteresis;
         TrendEstimator trend;
+        DomainObservation last;    // the last reading of the domain
+        bool rebudgeted = false;   // its budget changed after that reading
         DomainRuntimeState(const HysteresisConfig& cfg, std::size_t win)
             : hysteresis(cfg), trend(win) {}
     };

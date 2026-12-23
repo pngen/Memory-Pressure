@@ -83,7 +83,7 @@ throws is treated as `Failed`.
 
 An observation with the validity `Failed` or `Unavailable` holds no measurement.
 The domain keeps its last state, marked stale; one that was never read is
-`Unknown`.
+`Unknown`. A budget that changes in the meantime is applied to the last reading.
 
 ### 2. Interpretation
 

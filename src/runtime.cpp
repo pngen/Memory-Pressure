@@ -125,6 +125,7 @@ std::optional<std::string> PressureRuntime::set_policy(PressurePolicy p) {
     auto err = validate_policy(p);
     if (err) return err;
     auto next = std::make_shared<const PressurePolicy>(std::move(p));
+    std::uint64_t lost = 0;
     {
         std::lock_guard<std::mutex> rl(refresh_mutex_);
         // The debounce configuration changes; what each domain has resolved to
@@ -133,13 +134,15 @@ std::optional<std::string> PressureRuntime::set_policy(PressurePolicy p) {
         const auto max_queue = static_cast<std::size_t>(std::min<std::uint64_t>(next->max_queued_events, ~std::size_t{0}));
         // Under the registry lock, so that a new subscription gets either bound whole.
         std::lock_guard<std::mutex> gl(registry_mutex_);
-        for (auto& s : subscriptions_) if (s) s->set_max_queue(max_queue);
+        for (auto& s : subscriptions_) if (s) lost += s->set_max_queue(max_queue);
+        lost_events_ += lost;
         std::lock_guard<std::mutex> pl(policy_mutex_);
         policy_ = std::move(next);
     }
     {
         std::lock_guard<std::mutex> sl(stats_mutex_);
         ++stats_.policy_changes;
+        stats_.event_dropped += lost;
     }
     return std::nullopt;
 }
@@ -289,10 +292,12 @@ std::shared_ptr<const Snapshot> PressureRuntime::refresh(std::uint64_t now_ms) {
     std::uint64_t obs_count = 0;
     std::uint64_t stale_count = 0;
 
-    for (auto& po : all) {
+    // `retained`: not a new sample but the last reading of a domain whose
+    // provider is out, interpreted again because its budget changed.
+    auto interpret = [&](ProvObs& po, bool retained) {
         bool provider_marked_stale = false;
         for (auto& obs : po.obs) {
-            if (!observed_ids.insert(obs.id).second) {
+            if (!retained && !observed_ids.insert(obs.id).second) {
                 // One domain, one interpretation per cycle.  A second observation
                 // of the same id would step its debounce twice and repeat the
                 // domain in the snapshot.
@@ -316,7 +321,7 @@ std::shared_ptr<const Snapshot> PressureRuntime::refresh(std::uint64_t now_ms) {
                     obs.validity = Validity::Stale;
                 }
             }
-            if (obs.validity == Validity::Stale) {
+            if (obs.validity == Validity::Stale && !retained) {
                 ++stale_count;
                 new_snap->stale_data = true;
                 auto hs = health.find(po.name);
@@ -367,7 +372,11 @@ std::shared_ptr<const Snapshot> PressureRuntime::refresh(std::uint64_t now_ms) {
                                                   : (obs.usable_capacity.value_or(obs.total_capacity));
             const double util = utilization_for(obs.committed, usable);
 
-            st.trend.add_sample(obs.committed, now_ms);
+            if (!retained) {
+                st.trend.add_sample(obs.committed, now_ms);
+                st.last = obs;
+                st.rebudgeted = false;
+            }
             TrendEstimate te = st.trend.estimate();
             if (te.samples < 2 && std::isfinite(obs.growth_bytes_per_s) && obs.growth_bytes_per_s != 0.0) {
                 // One sample has no slope of its own; the provider has measured one.
@@ -445,9 +454,10 @@ std::shared_ptr<const Snapshot> PressureRuntime::refresh(std::uint64_t now_ms) {
             ds.peak_level = st.peak_level_rank;
 
             domains.push_back(std::move(ds));
-            ++obs_count;
+            if (!retained) ++obs_count;
         }
-    }
+    };
+    for (auto& po : all) interpret(po, false);
 
     // Provider health: reported when it changes.
     for (const auto& [name, status] : health) {
@@ -478,6 +488,22 @@ std::shared_ptr<const Snapshot> PressureRuntime::refresh(std::uint64_t now_ms) {
         if (unread || ph == ProviderStatus::Failed || ph == ProviderStatus::Stale || ph == ProviderStatus::Unavailable) {
             DomainState keeper = pd;
             keeper.previous_level = pd.level;
+            // A budget that is set, changed or cleared while the provider is
+            // out counts now, for the last reading, not when it comes back.
+            const auto bit = bm.find(pd.id);
+            keeper.governed = bit != bm.end() && bit->second.hard_capacity != 0;
+            keeper.budget = keeper.governed ? bit->second : default_budget();
+            const auto st = domain_states_.find(pd.id);
+            if (st != domain_states_.end()) {
+                if (!(keeper.budget == pd.budget)) st->second.rebudgeted = true;
+                if (st->second.rebudgeted) {
+                    ProvObs last{pd.provider, {st->second.last}};
+                    last.obs.front().validity = Validity::Stale;
+                    interpret(last, true);
+                    keeper = std::move(domains.back());
+                    domains.pop_back();
+                }
+            }
             if (pd.level != PressureLevel::Unknown) {
                 keeper.validity = Validity::Stale;
                 keeper.confidence = Confidence::Low;

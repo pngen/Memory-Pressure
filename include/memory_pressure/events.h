@@ -73,8 +73,9 @@ public:
     bool push(const PressureEvent& e, std::uint64_t* lost = nullptr);
     bool try_pop(PressureEvent& out);
     std::size_t pending() const;
-    // Changes the queue bound.  Oldest events beyond it are dropped.
-    void set_max_queue(std::size_t max_queue);
+    // Changes the queue bound.  Oldest events beyond it are dropped.  Returns
+    // the number of events that cost.
+    std::uint64_t set_max_queue(std::size_t max_queue);
     void set_callback(std::function<void(const PressureEvent&)> cb);
     // No callback starts after this, and one that is running on another thread
     // has ended when it returns.  (Called from inside a callback it does not

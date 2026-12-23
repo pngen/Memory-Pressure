@@ -218,6 +218,20 @@ TEST(budget_reserve_and_policy_changes_are_events) {
     EXPECT(drain(*sub).empty());
 }
 
+TEST(reserve_moved_to_another_purpose_is_an_event) {
+    Rig r;
+    Budget b;
+    b.hard_capacity = 1000 * kMiB;
+    b.reserves = {{ReserveKind::Checkpoint, "ckpt", 100 * kMiB}};
+    r.rt.set_budget(kGpu, b);
+    r.see({reading(kGpu, DomainType::AcceleratorMemory, 10 * kMiB)});
+    auto sub = r.rt.subscribe(SubscriptionFilter{});
+    b.reserves = {{ReserveKind::Migration, "move", 100 * kMiB}};
+    r.rt.set_budget(kGpu, b);
+    r.again();
+    EXPECT(count(drain(*sub), PressureEventType::ReserveChanged) == 1);
+}
+
 TEST(pressure_from_the_start_is_entered) {
     Rig r;
     auto sub = r.rt.subscribe(SubscriptionFilter{});
@@ -225,6 +239,22 @@ TEST(pressure_from_the_start_is_entered) {
     r.see({reading(kGpu, DomainType::AcceleratorMemory, 200 * kMiB)}, 1);   // EXHAUSTED at once
     EXPECT(r.state(kGpu).level == PressureLevel::Exhausted);
     EXPECT(count(drain(*sub), PressureEventType::PressureEntered) == 1);
+}
+
+TEST(events_lost_to_a_smaller_bound_are_reported) {
+    Rig r;
+    auto sub = r.rt.subscribe(SubscriptionFilter{});
+    std::vector<DomainObservation> many;
+    for (std::uint64_t i = 1; i <= 10; ++i) many.push_back(reading({5, i}, DomainType::HostMemory, kMiB));
+    r.see(many, 1);
+    EXPECT(sub->pending() > 2 && sub->dropped() == 0);
+    PressurePolicy p = default_policy();
+    p.max_queued_events = 2;
+    r.rt.set_policy(p);
+    const auto dropped = sub->dropped();
+    EXPECT(dropped > 0);
+    EXPECT(r.rt.stats().event_dropped == dropped);
+    EXPECT(r.again()->events.dropped == dropped);
 }
 
 TEST(small_score_changes_keep_the_generation) {
@@ -347,6 +377,14 @@ TEST(aggregate_settings_are_validated) {
     EXPECT(validate_policy(p).has_value());
 }
 
+TEST(score_stays_in_range_for_the_largest_weights) {
+    PressurePolicy p = default_policy();
+    p.weights.utilization = p.weights.free_deficit = 1e308;   // finite, but not their sum
+    EXPECT(!validate_policy(p).has_value());
+    const double v = score_domain(1.0, true, 0.0, 0.0, 0.0, 0, Confidence::Authoritative, Validity::Valid, p.weights).value;
+    EXPECT(v > 0.99 && v <= 1.0);
+}
+
 TEST(policy_and_budget_equality_cover_every_field) {
     PressurePolicy a = default_policy(), b = default_policy();
     EXPECT(a == b);
@@ -376,6 +414,46 @@ TEST(minimum_free_reserve_is_held_back) {
     EXPECT(b.usable_capacity() == 700);
     b.emergency_reserve_bytes = 400;
     EXPECT(b.usable_capacity() == 600);
+}
+
+TEST(reserves_without_a_hard_capacity_are_refused) {
+    Budget b;
+    EXPECT(!validate_budget(b).has_value());
+    b.emergency_reserve_bytes = 100 * kMiB;
+    EXPECT(validate_budget(b).has_value());
+    b = Budget{};
+    b.minimum_free_reserve = 100 * kMiB;
+    Rig r;
+    EXPECT(r.rt.set_budget(kGpu, b).has_value());
+    EXPECT(!budget_from_json(budget_to_json(b)).has_value());
+}
+
+TEST(budget_counts_while_the_provider_is_out) {
+    Rig r;
+    r.see({reading(kGpu, DomainType::AcceleratorMemory, 300 * kMiB)});
+    r.provider->next.status = ProviderStatus::Failed;
+    r.provider->next.observations.clear();
+    r.again();
+    EXPECT(r.rt.admit(kGpu, 200 * kMiB).decision == AdmissionDecision::AcceptWithCaution);
+
+    auto sub = r.rt.subscribe(SubscriptionFilter{});
+    r.budget(kGpu, 400 * kMiB);
+    r.again();
+    EXPECT(r.rt.admit(kGpu, 200 * kMiB).decision == AdmissionDecision::Defer);
+    EXPECT(r.state(kGpu).available == 100 * kMiB);
+    EXPECT(count(drain(*sub), PressureEventType::BudgetChanged) == 1);
+    r.again(3);
+    EXPECT(r.state(kGpu).level == PressureLevel::Elevated);
+    EXPECT(r.state(kGpu).validity == Validity::Stale);
+    EXPECT(r.state(kGpu).committed == 300 * kMiB);
+
+    r.budget(kGpu, 200 * kMiB);
+    r.again();
+    EXPECT(r.rt.admit(kGpu, 1).decision == AdmissionDecision::Reject);
+    r.rt.clear_budget(kGpu);
+    r.again();
+    EXPECT(!r.state(kGpu).governed);
+    EXPECT(r.state(kGpu).available == 700 * kMiB);
 }
 
 TEST(soft_capacity_raises_the_level) {
