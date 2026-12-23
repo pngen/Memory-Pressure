@@ -11,10 +11,14 @@ int main() {
     Budget b; b.hard_capacity = 128ULL*1024*1024; rt.set_budget(d.id, b);
     for (int i = 0; i < 40; ++i) rt.refresh(1000 + i*100);
     DomainResponse dr = rt.response_for(d.id);
-    if (dr.relief && dr.relief->is_reclaim())
-        std::cout << "reclaim target=" << dr.relief->target_bytes
-                  << " urgency=" << to_string(dr.relief->urgency) << std::endl;
-    else
+    bool asked = false;
+    for (const ReliefRequest& rr : dr.requests) {
+        if (!rr.is_reclaim()) continue;
+        asked = true;
+        std::cout << "reclaim target=" << rr.target_bytes
+                  << " urgency=" << to_string(rr.urgency) << std::endl;
+    }
+    if (!asked)
         std::cout << "no reclaim request (level=" << to_string(dr.level) << ")" << std::endl;
-    return 0;
+    return asked ? 0 : 1;
 }

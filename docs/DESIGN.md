@@ -42,8 +42,8 @@ Everything that can grow without a bound is bounded, and the bound is part of
 the contract:
 
 - `Snapshot` history is bounded (`set_history_limit`, default 64).
-- `Subscription` queues are bounded (`Subscription` `max_queue`, default
-  256, with an explicit `EventOverflowPolicy`). Events that do not fit are
+- `Subscription` queues are bounded (`PressurePolicy::max_queued_events`,
+  with an explicit `EventOverflowPolicy`). Events that do not fit are
   dropped or rejected and counted -- never silently unbounded.
 - `TrendEstimator` `window_samples`, default 16, and `max_window_age_ms`,
   default 60 s, bound the trend window.
@@ -144,6 +144,5 @@ The design refuses to pretend to knowledge it does not have:
   silently keeping the last good value forever.
 - Unknown pressure (`PressureLevel::Unknown`) is a real, distinct state that
   does not participate in escalation ordering.
-- Capacity values are serialized as integers and read back exactly only below
-  2^53 (~9 PB); larger values are explicitly out of the lossless range (see
-  SERIALIZATION.md and LIMITATIONS.md).
+- A reading that failed is never taken for zero usage: the domain keeps its
+  last state, marked stale, or is `Unknown`.

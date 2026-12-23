@@ -18,9 +18,9 @@ namespace memory_pressure {
 // A short summary of the events observed while producing a snapshot.  Kept
 // bounded so a snapshot's size is independent of event volume.
 struct SnapshotEventSummary {
-    std::vector<std::string> classes;   // event class names (bounded count)
+    std::vector<std::string> classes;   // event class names, each once
     std::uint32_t count = 0;            // total events produced during the cycle
-    std::uint32_t dropped = 0;          // events dropped due to queue bounds
+    std::uint32_t dropped = 0;          // events subscribers lost to their queue bounds since the last snapshot
 };
 
 struct Snapshot {
@@ -52,7 +52,10 @@ struct Snapshot {
 };
 
 // Structural difference between two snapshots, used to drive generation bumps
-// and events.  Only *material* differences are reported.
+// and events.  Only *material* differences are reported: the aggregate score
+// moves with every byte, so it counts from a change of kMaterialScoreChange.
+inline constexpr double kMaterialScoreChange = 0.01;
+
 struct SnapshotDiff {
     std::vector<PressureDomainId> added_domains;
     std::vector<PressureDomainId> removed_domains;

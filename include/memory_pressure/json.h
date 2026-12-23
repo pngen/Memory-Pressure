@@ -6,9 +6,8 @@
 // malformed, oversized, or non-finite input is rejected *before* any
 // allocation decision is made downstream.
 //
-// Numbers are stored as double.  Capacities in practice are far below 2^53
-// (9 PB), so integer capacity round-trips are exact; this is stated in
-// LIMITATIONS.md and enforced with bounds checks in the semantic layer.
+// Integers in the range of int64_t and uint64_t are kept exactly; every other
+// number is a double.  Copies are independent values.
 
 #include <cstdint>
 #include <functional>
@@ -35,6 +34,11 @@ public:
     Json(const char* s);
     Json(std::string s);
     Json(std::string_view s);
+    Json(const Json& other);
+    Json(Json&& other) noexcept;
+    Json& operator=(const Json& other);
+    Json& operator=(Json&& other) noexcept;
+    ~Json();
 
     static Json array();
     static Json object();
@@ -81,27 +85,26 @@ public:
     // Semantic validation: reject NaN / infinity when present.
     bool is_finite() const noexcept;
 
-    // Traversal helpers used by validators.
+    // Calls f for this value and for everything inside it, parents first.
     void visit(const std::function<void(const Json&)>& f) const;
 
 private:
     struct Data;
-    explicit Json(std::shared_ptr<Data> d);
     static const std::vector<Json>& empty_arr() noexcept;
     static const std::map<std::string, Json>& empty_obj() noexcept;
-    std::shared_ptr<Data> data_;
+    std::unique_ptr<Data> data_;
 };
 
 // ---------------------------------------------------------------------------
 // Strict parser.  Returns nullopt on any malformed, oversized, or non-finite
-// input.  Limits apply to nesting depth, aggregate byte length, and string
+// input, and on an object that names a member twice.  Limits apply to nesting depth, aggregate byte length, and string
 // length so adversarial input cannot cause unbounded allocation.
 // ---------------------------------------------------------------------------
 struct JsonParseLimits {
     std::size_t max_depth = 128;          // nesting depth
     std::size_t max_bytes = 4 * 1024 * 1024; // total parse input bytes
     std::size_t max_string = 1024 * 1024;    // single string length
-    bool reject_non_finite = true;         // reject NaN / Infinity literals
+    bool reject_non_finite = true;         // false: a number beyond the range of double reads as infinity
 };
 
 std::optional<Json> json_parse(std::string_view text, const JsonParseLimits& limits = {});

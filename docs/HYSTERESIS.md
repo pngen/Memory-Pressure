@@ -16,7 +16,7 @@ deterministic for an identical sequence of raw levels and timestamps.
 | `min_dwell_duration_ms` | 0.0 | minimum time a level must be held |
 | `escalation_delay_ms` | 0.0 | delay before `escalating` |
 | `recovery_delay_ms` | 0.0 | delay before `recovering` |
-| `immediate_emergency_escalation` | true | bypass delay (not dwell) on `Exhausted` |
+| `immediate_emergency_escalation` | true | adopt `Exhausted` at once, without dwell or delay |
 | `max_debounce_observations` | 4 | bound on confirmations before acting |
 
 The configuration is used to construct the per-domain `HysteresisState`. On the
@@ -30,7 +30,7 @@ class HysteresisState {
 public:
     explicit HysteresisState(const HysteresisConfig& cfg);
     PressureLevel update(PressureLevel raw, std::uint64_t now_ms);
-    PressureLevel current() const noexcept;   // Unknown before first observation
+    PressureLevel current() const noexcept;   // Normal before first observation
     bool in_hold() const noexcept;
     std::uint32_t pending_observations() const noexcept;
     void reset() noexcept;
@@ -38,7 +38,7 @@ public:
 ```
 
 - `update(raw, now_ms)` feeds a raw level at a time and returns the resolved level.
-- `current()` is the currently resolved level (`Unknown` after construction).
+- `current()` is the currently resolved level (`Normal` after construction).
 - `in_hold()` is true while a transition is pending confirmation.
 - `pending_observations()` is the number of confirmations collected for the pending transition.
 - `reset()` returns the machine to `Normal`.
@@ -56,10 +56,7 @@ Escalation is measured as `severity_rank(raw) > severity_rank(level_)`; a loweri
 level is `recovering`. If `raw == Exhausted`, the raw level is escalating, and
 `immediate_emergency_escalation` is enabled, the machine adopts the raw
 `Exhausted` level immediately -- it does not enter the pending/confirmation path at
-all (neither the dwell confirmations nor the delay apply). The config field is
-documented as "bypass delay (not dwell) on EXHAUSTED", but the implementation
-returns immediately, so both the confirmation count and the delay are skipped on the
-emergency path.
+all (neither the dwell confirmations nor the delay apply).
 
 ### Pending confirmation
 
@@ -79,7 +76,7 @@ A transition is committed only when `all three` conditions hold:
 | delay | `now_ms - pending_since_ms_ >= wait`, where `wait` is `escalation_delay_ms` when escalating, else `recovery_delay_ms` |
 
 Until then the machine returns the old `level_`. This is what makes transitions
-`sticky`.
+`sticky`. When `now_ms` goes back, the wait starts again at the new time.
 
 ## Oscillation prevention
 

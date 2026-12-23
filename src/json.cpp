@@ -2,6 +2,7 @@
 
 #include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -125,7 +126,7 @@ struct Parser {
             get();
             Json val;
             if (!parse_value(val)) return false;
-            obj[std::move(key.as_string().value_or(std::string()))] = std::move(val);
+            if (!obj.object_items().emplace(key.as_string().value_or(std::string()), std::move(val)).second) return fail();
             skip_ws();
             char e = get();
             if (e == '}') { --depth; out = std::move(obj); return true; }
@@ -223,12 +224,15 @@ struct Parser {
         } else {
             return fail();
         }
+        bool integral = true;
         if (!at_end() && peek() == '.') {
+            integral = false;
             get();
             if (at_end() || peek() < '0' || peek() > '9') return fail();
             while (!at_end() && peek() >= '0' && peek() <= '9') get();
         }
         if (!at_end() && (peek() == 'e' || peek() == 'E')) {
+            integral = false;
             get();
             if (!at_end() && (peek() == '+' || peek() == '-')) get();
             if (at_end() || peek() < '0' || peek() > '9') return fail();
@@ -236,10 +240,21 @@ struct Parser {
         }
         const char* b = s.data() + start;
         const char* e = s.data() + pos;
+        if (integral) {
+            std::int64_t i = 0;
+            if (std::from_chars(b, e, i).ec == std::errc()) { out = Json(i); return true; }
+            std::uint64_t u = 0;
+            if (std::from_chars(b, e, u).ec == std::errc()) { out = Json(u); return true; }
+        }
         double value = 0.0;
         auto[pc, ec] = std::from_chars(b, e, value, std::chars_format::general);
-        if (ec != std::errc() || pc != e) return fail();
-        if (!std::isfinite(value) && limits.reject_non_finite) return fail();
+        if (pc != e) return fail();
+        if (ec == std::errc::result_out_of_range && !limits.reject_non_finite) {
+            // Too large or too small?  strtod tells, and needs a terminated string.
+            value = std::strtod(std::string(b, e).c_str(), nullptr);
+        } else if (ec != std::errc()) {
+            return fail();
+        }
         out = Json(value);
         return true;
     }
@@ -250,19 +265,21 @@ void serialize_to(const Json& v, std::string& out, bool& finite_ok) {
         case Json::Type::Null: out += "null"; break;
         case Json::Type::Bool: out += (v.as_bool().value_or(false) ? "true" : "false"); break;
         case Json::Type::Number: {
+            char buf[64];
+            if (const auto u = v.as_uint64()) {
+                auto res = std::to_chars(buf, buf + sizeof(buf), *u);
+                out.append(buf, res.ptr);
+                break;
+            }
+            if (const auto i = v.as_int64()) {
+                auto res = std::to_chars(buf, buf + sizeof(buf), *i);
+                out.append(buf, res.ptr);
+                break;
+            }
             const double d = v.as_number().value_or(0.0);
             if (!std::isfinite(d)) { finite_ok = false; return; }
-            char buf[64];
-            // 2^63 itself is not an int64 (the conversion of INT64_MAX to double
-            // rounds up to it), so the upper bound is exclusive.
-            if (std::floor(d) == d && d >= static_cast<double>(std::numeric_limits<std::int64_t>::min())
-                && d < 9223372036854775808.0) {
-                auto res = std::to_chars(buf, buf + sizeof(buf), static_cast<std::int64_t>(d));
-                out.append(buf, res.ptr);
-            } else {
-                auto res = std::to_chars(buf, buf + sizeof(buf), d, std::chars_format::general);
-                out.append(buf, res.ptr);
-            }
+            auto res = std::to_chars(buf, buf + sizeof(buf), d, std::chars_format::general);
+            out.append(buf, res.ptr);
             break;
         }
         case Json::Type::String: {
@@ -309,23 +326,31 @@ void serialize_to(const Json& v, std::string& out, bool& finite_ok) {
 struct Json::Data {
     Type type = Type::Null;
     bool b = false;
+    // A number is the one of the three that `kind` names.
+    enum class Number : std::uint8_t { Double, Signed, Unsigned } kind = Number::Double;
     double num = 0.0;
+    std::int64_t i64 = 0;
+    std::uint64_t u64 = 0;
     std::string str;
     std::vector<Json> arr;
     std::map<std::string, Json> obj;
 };
 
-Json::Json(std::shared_ptr<Data> d) : data_(std::move(d)) {}
-Json::Json(bool b) : data_(std::make_shared<Data>()) { data_->type = Type::Bool; data_->b = b; }
-Json::Json(double v) : data_(std::make_shared<Data>()) { data_->type = Type::Number; data_->num = v; }
-Json::Json(std::int64_t v) : data_(std::make_shared<Data>()) { data_->type = Type::Number; data_->num = static_cast<double>(v); }
-Json::Json(std::uint64_t v) : data_(std::make_shared<Data>()) { data_->type = Type::Number; data_->num = static_cast<double>(v); }
-Json::Json(const char* s) : data_(std::make_shared<Data>()) { data_->type = Type::String; data_->str = s ? s : ""; }
-Json::Json(std::string s) : data_(std::make_shared<Data>()) { data_->type = Type::String; data_->str = std::move(s); }
-Json::Json(std::string_view s) : data_(std::make_shared<Data>()) { data_->type = Type::String; data_->str.assign(s); }
+Json::Json(const Json& other) : data_(other.data_ ? std::make_unique<Data>(*other.data_) : nullptr) {}
+Json::Json(Json&& other) noexcept = default;
+Json& Json::operator=(const Json& other) { return *this = Json(other); }
+Json& Json::operator=(Json&& other) noexcept = default;
+Json::~Json() = default;
+Json::Json(bool b) : data_(std::make_unique<Data>()) { data_->type = Type::Bool; data_->b = b; }
+Json::Json(double v) : data_(std::make_unique<Data>()) { data_->type = Type::Number; data_->num = v; }
+Json::Json(std::int64_t v) : data_(std::make_unique<Data>()) { data_->type = Type::Number; data_->kind = Data::Number::Signed; data_->i64 = v; }
+Json::Json(std::uint64_t v) : data_(std::make_unique<Data>()) { data_->type = Type::Number; data_->kind = Data::Number::Unsigned; data_->u64 = v; }
+Json::Json(const char* s) : data_(std::make_unique<Data>()) { data_->type = Type::String; data_->str = s ? s : ""; }
+Json::Json(std::string s) : data_(std::make_unique<Data>()) { data_->type = Type::String; data_->str = std::move(s); }
+Json::Json(std::string_view s) : data_(std::make_unique<Data>()) { data_->type = Type::String; data_->str.assign(s); }
 
-Json Json::array() { Json j; j.data_ = std::make_shared<Data>(); j.data_->type = Type::Array; return j; }
-Json Json::object() { Json j; j.data_ = std::make_shared<Data>(); j.data_->type = Type::Object; return j; }
+Json Json::array() { Json j; j.data_ = std::make_unique<Data>(); j.data_->type = Type::Array; return j; }
+Json Json::object() { Json j; j.data_ = std::make_unique<Data>(); j.data_->type = Type::Object; return j; }
 Json Json::null() { return Json(); }
 
 Json::Type Json::type() const noexcept { return data_ ? data_->type : Type::Null; }
@@ -337,23 +362,40 @@ bool Json::is_array() const noexcept { return type() == Type::Array; }
 bool Json::is_object() const noexcept { return type() == Type::Object; }
 
 std::optional<bool> Json::as_bool() const noexcept { if (!is_bool() || !data_) return std::nullopt; return data_->b; }
-std::optional<double> Json::as_number() const noexcept { if (!is_number() || !data_) return std::nullopt; return data_->num; }
+std::optional<double> Json::as_number() const noexcept {
+    if (!is_number()) return std::nullopt;
+    if (data_->kind == Data::Number::Signed) return static_cast<double>(data_->i64);
+    if (data_->kind == Data::Number::Unsigned) return static_cast<double>(data_->u64);
+    return data_->num;
+}
 std::optional<std::string> Json::as_string() const noexcept { if (!is_string() || !data_) return std::nullopt; return data_->str; }
 
 std::optional<std::int64_t> Json::as_int64() const noexcept {
-    auto d = as_number(); if (!d) return std::nullopt;
-    const double v = *d;
+    if (!is_number()) return std::nullopt;
+    if (data_->kind == Data::Number::Signed) return data_->i64;
+    if (data_->kind == Data::Number::Unsigned) {
+        if (data_->u64 > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) return std::nullopt;
+        return static_cast<std::int64_t>(data_->u64);
+    }
+    // The upper bounds here and below are exclusive: 2^63 and 2^64 themselves
+    // do not fit.
+    const double v = data_->num;
     if (!std::isfinite(v)) return std::nullopt;
     if (std::floor(v) != v) return std::nullopt;
     if (v < static_cast<double>(std::numeric_limits<std::int64_t>::min()) || v >= 9223372036854775808.0) return std::nullopt;
     return static_cast<std::int64_t>(v);
 }
 std::optional<std::uint64_t> Json::as_uint64() const noexcept {
-    auto d = as_number(); if (!d) return std::nullopt;
-    const double v = *d;
+    if (!is_number()) return std::nullopt;
+    if (data_->kind == Data::Number::Unsigned) return data_->u64;
+    if (data_->kind == Data::Number::Signed) {
+        if (data_->i64 < 0) return std::nullopt;
+        return static_cast<std::uint64_t>(data_->i64);
+    }
+    const double v = data_->num;
     if (!std::isfinite(v)) return std::nullopt;
     if (std::floor(v) != v) return std::nullopt;
-    if (v < 0 || v > 9007199254740992.0) return std::nullopt;
+    if (v < 0 || v >= 18446744073709551616.0) return std::nullopt;
     return static_cast<std::uint64_t>(v);
 }
 
@@ -363,11 +405,11 @@ void Json::push_back(Json v) { if (data_ && data_->type == Type::Array) data_->a
 const std::map<std::string, Json>& Json::object_items() const noexcept { return (data_ && data_->type == Type::Object) ? data_->obj : empty_obj(); }
 std::map<std::string, Json>& Json::object_items() noexcept { static std::map<std::string, Json> dummy; return (data_ && data_->type == Type::Object) ? data_->obj : dummy; }
 Json& Json::operator[](const std::string& key) {
-    if (!data_ || data_->type != Type::Object) { data_ = std::make_shared<Data>(); data_->type = Type::Object; }
+    if (!data_ || data_->type != Type::Object) { data_ = std::make_unique<Data>(); data_->type = Type::Object; }
     return data_->obj[key];
 }
 Json& Json::operator[](std::string&& key) {
-    if (!data_ || data_->type != Type::Object) { data_ = std::make_shared<Data>(); data_->type = Type::Object; }
+    if (!data_ || data_->type != Type::Object) { data_ = std::make_unique<Data>(); data_->type = Type::Object; }
     return data_->obj[std::move(key)];
 }
 bool Json::has(const std::string& key) const noexcept { return data_ && data_->type == Type::Object && data_->obj.find(key) != data_->obj.end(); }
@@ -385,13 +427,18 @@ std::size_t Json::size() const noexcept {
 std::size_t Json::byte_size() const noexcept { auto s = json_serialize(*this); return s ? s->size() : 0; }
 bool Json::is_finite() const noexcept {
     if (!data_) return true;
-    if (data_->type == Type::Number) return std::isfinite(data_->num);
+    if (data_->type == Type::Number) return data_->kind != Data::Number::Double || std::isfinite(data_->num);
     bool ok = true;
     if (data_->type == Type::Array) { for (const auto& v : data_->arr) ok = ok && v.is_finite(); }
     else if (data_->type == Type::Object) { for (const auto& [k, v] : data_->obj) { (void)k; ok = ok && v.is_finite(); } }
     return ok;
 }
-void Json::visit(const std::function<void(const Json&)>& f) const { if (f) f(*this); }
+void Json::visit(const std::function<void(const Json&)>& f) const {
+    if (!f) return;
+    f(*this);
+    for (const auto& v : array_items()) v.visit(f);
+    for (const auto& member : object_items()) member.second.visit(f);
+}
 
 const std::vector<Json>& Json::empty_arr() noexcept { static const std::vector<Json> v; return v; }
 const std::map<std::string, Json>& Json::empty_obj() noexcept { static const std::map<std::string, Json> m; return m; }

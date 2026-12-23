@@ -36,7 +36,7 @@ struct AdmissionHint {
     AdmissionDecision decision = AdmissionDecision::Reject;
     std::string explanation;
     std::uint64_t requested_bytes = 0;
-    std::uint64_t safe_bytes = 0;          // max new allocation that is safe right now
+    std::uint64_t safe_bytes = 0;          // largest request that would be admitted right now
     PressureLevel domain_level = PressureLevel::Unknown;
     bool reserve_available = false;
 };
@@ -69,7 +69,8 @@ struct DomainResponse {
     PressureLevel level = PressureLevel::Unknown;
     std::vector<ResponseAction> actions;
     std::string explanation;
-    std::optional<ReliefRequest> relief;   // set when reclaim/demotion is issued
+    std::vector<ReliefRequest> requests;   // one for each recommended demotion / reclaim, in action order
+    std::optional<ReliefRequest> relief;   // the first of them
 };
 
 } // namespace memory_pressure

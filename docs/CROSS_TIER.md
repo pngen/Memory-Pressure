@@ -24,18 +24,18 @@ At the snapshot level, `aggregate_level` is the max severity rank across all pre
 
 ```text
 aggregate_level = max(severity_rank(d.level) for d in domains)
-aggregate_score = clamp01( sum(weight(role(d)) * d.score) / sum(weight(role(d))) )
+aggregate_score = clamp01( sum(weight(d) * d.score) / sum(weight(d)) )
 ```
 
-The `weight(role)` comes from `policy.aggregate.role_weight` (1.0 when a role is absent). `bottleneck_penalty`, `reserve_exhaustion_penalty`, and `response_feasibility_penalty` are the knobs for weighting a bounding tier (see POLICY.md).
+`weight(d)` starts from `policy.aggregate.role_weight` for the role of the domain (1.0 when a role is absent). `bottleneck_penalty`, `reserve_exhaustion_penalty`, and `response_feasibility_penalty` multiply it for the domains they apply to (see POLICY.md).
 
 ## The cross-tier demotion rule
 
 Demotion moves accelerator memory into host-like memory. If the host tier is itself critically pressured there is no room to demote into, so requesting a demotion would be **infeasible**. The runtime therefore suppresses `RequestDemotion` on accelerator domains in that case.
 
-For each accelerator domain at `High` or `Critical`, the runtime removes `RequestDemotion` from its responses when either condition holds:
+For each accelerator domain at `High`, `Critical` or `Exhausted`, the runtime removes `RequestDemotion` from its responses when either condition holds:
 
-- the host tier is **not present at all** (no host-like domain), or
+- the host tier is **not present at all** (no host-like domain with a known level), or
 - the host severity is **>= CRITICAL**.
 
 The effect is the scenario in the title: **GPU HIGH + host CRITICAL prevents demotion.** When the accelerator is `High` and the host is at `Critical` (or higher, or absent), the runtime does not request that GPU memory be demoted to the host.
@@ -47,9 +47,10 @@ The effect is the scenario in the title: **GPU HIGH + host CRITICAL prevents dem
 | `High` | host >= `Critical` | `RequestDemotion` removed |
 | `Critical` | host < `Critical` | `RequestDemotion` kept |
 | `Critical` | host >= `Critical` | `RequestDemotion` removed |
-| `Exhausted` | any | `RequestDemotion` kept (no suppression) |
+| `Exhausted` | host < `Critical` | `RequestDemotion` kept |
+| `Exhausted` | host >= `Critical` or absent | `RequestDemotion` removed |
 
-The suppression applies **only** to accelerator domains (`DomainType::AcceleratorMemory`) and **only** at `High`/`Critical`. At `Exhausted` the base action list already includes `EmergencyStopGrowth` and `RejectNewWork`, and demotion is retained -- the domain is past the point of a feasibility filter.
+The suppression applies **only** to accelerator domains (`DomainType::AcceleratorMemory`). The other actions stay: an `Exhausted` accelerator is still told to stop growing, to reject new work and to reclaim.
 
 ## Why this matters
 

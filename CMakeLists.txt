@@ -18,7 +18,7 @@ option(MEMORY_PRESSURE_BUILD_CLI       "Build the memory-pressure command-line t
 option(MEMORY_PRESSURE_BUILD_TESTS     "Build the test suite" ON)
 option(MEMORY_PRESSURE_BUILD_EXAMPLES  "Build the runnable examples" ON)
 option(MEMORY_PRESSURE_BUILD_BENCHMARKS "Build the benchmarks" ON)
-option(MEMORY_PRESSURE_ENABLE_CUDA     "Enable CUDA provider support (auto-detected)" ON)
+option(MEMORY_PRESSURE_ENABLE_CUDA     "Let the CUDA provider look for NVIDIA libraries at run time" ON)
 
 # ---------------------------------------------------------------------------
 # Compiler configuration.  MSVC is the primary supported toolchain; portability

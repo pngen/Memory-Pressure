@@ -36,7 +36,7 @@ struct Backpressure {
 
 The two fields a consumer most often uses are:
 
-- `max_new_allocation` -- the largest single allocation that is reasonably safe right now. It is `available / 4`, or `0` when the domain is governed and has no available bytes.
+- `max_new_allocation` -- the largest single allocation that is reasonably safe right now. It is `available / 4`, and `0` whenever `admit()` refuses everything: at `Critical`, `Exhausted` and `Unknown`.
 - `admission_reduction` -- a suggested fractional reduction in admission rate:`0.5` at `High`, `0.8` at `Critical`, `1.0` at `Exhausted`, `0.0` otherwise.
 
 A consumer can query `backpressure(id)` on every new-work decision. It is cheap and lock-free at the point of use because it only reads the already-published snapshot.
@@ -50,13 +50,13 @@ struct AdmissionHint {
     AdmissionDecision decision = AdmissionDecision::Reject;
     std::string explanation;
     std::uint64_t requested_bytes = 0;
-    std::uint64_t safe_bytes = 0;   // max new allocation that is safe right now
+    std::uint64_t safe_bytes = 0;   // largest request that would be admitted right now
     PressureLevel domain_level = PressureLevel::Unknown;
     bool reserve_available = false;
 };
 ```
 
-`admit(id, bytes)` resolves the domain in the current snapshot, records `requested_bytes`, `safe_bytes = DomainState::available`, and `reserve_available = (available >= budget.admission_headroom)`, then applies a per-level decision table:
+`admit(id, bytes)` resolves the domain in the current snapshot, records `requested_bytes`, `safe_bytes` (the limit of the table below, 0 where everything is refused), and `reserve_available = (available >= budget.admission_headroom)`, then applies a per-level decision table:
 
 | Level | Rule | Decision |
 |-------|------|----------|
@@ -67,7 +67,7 @@ struct AdmissionHint {
 | `Exhausted` | always | `Reject` |
 | `Unknown` | always | `Defer` |
 
-The decision and its reasoning are returned together, so a consumer can log or surface the explanation. When there is no snapshot, `admit` returns `Reject` with the reason `no snapshot available`; when the domain is unknown, it returns `Defer` with `domain unknown`.
+The decision and its reasoning are returned together, so a consumer can log or surface the explanation. When the data of the domain is stale, `Accept` becomes `AcceptWithCaution`. When the domain is not in the snapshot, `admit` returns `Defer` with `domain unknown`.
 
 ## How consumers query synchronously
 
@@ -83,7 +83,7 @@ if (snap) {
 
 Because `refresh()` publishes a new snapshot by atomically swapping a `shared_ptr<const Snapshot>`, a query can run concurrently with a refresh and always sees a consistent, immutable view. There is no lock held across the query (see ARCHITECTURE.md, EVENTS.md).
 
-`response_for(id)` is the richer variant: it returns a `DomainResponse` with the action list and an optional `ReliefRequest` (reclaim or demotion) carrying a concrete `target_bytes`, an `urgency`, a `generation`, and a `minimum_useful_relief` threshold. `explain(id)` returns the human-readable explanation string.
+`response_for(id)` is the richer variant: it returns a `DomainResponse` with the action list and `requests`, one `ReliefRequest` for each recommended reclaim or demotion (`relief` is the first of them), carrying a concrete `target_bytes`, an `urgency`, a `generation`, and a `minimum_useful_relief` threshold. `explain(id)` returns the human-readable explanation string.
 
 ## Relationship to events
 

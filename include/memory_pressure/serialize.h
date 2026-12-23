@@ -1,11 +1,12 @@
 #pragma once
 // Versioned JSON serialization for policy, snapshots, events, observations,
 // statistics, and pressure traces.  The reader rejects malformed, oversized,
-// non-finite, unknown-schema-version, and semantically-impossible input.
+// non-finite, unknown-schema-version, and semantically-impossible input.  A
+// member that is absent keeps its default (the ones a value cannot do without
+// are required); a member that is present with the wrong type, an unknown name
+// or a number that does not fit is an error.
 //
-// Capacity values are serialized as integers and read back exactly for values
-// below 2^53 (so capacities through ~9 PB round-trip losslessly); see
-// LIMITATIONS.md.
+// Integers are written and read back exactly over the whole 64-bit range.
 
 #include <cstdint>
 #include <optional>

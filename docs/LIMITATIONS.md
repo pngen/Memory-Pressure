@@ -9,9 +9,9 @@ This document is an honest inventory of what Memory Pressure does not yet cover 
 - **Device identity fallback.** When the CUDA device UUID is unavailable, identity falls back to a hash of `name + ordinal`. That is stable for a given name/ordinal pair but is **not** stable across reinstallation or a different driver that re-numbers or renames devices.
 - **Windows only for the host provider.** `WindowsHostProvider` is Windows-only (guarded by `#ifdef _WIN32`). On any other platform it reports `Unavailable`, and there is no Linux/other-OS host provider in the tree.
 
-## JSON / capacity bound
+## JSON
 
-- **`< 2^53` capacity round-trip.** `Json` stores numbers as double. Integer capacity round-trips are exact only below 2^53 (9,007,199,254,740,992, ~9 PiB); `as_uint64` **rejects** values above that bound rather than silently truncating. Any capacity greater than ~9 PiB cannot be represented losslessly in JSON.
+- **Integers above 2^53 need an exact reader.** This library writes and reads all 64 bits. Many other JSON readers store numbers as `double` and round such values.
 - **Integrality is enforced.** A non-integral or out-of-range integer accessor returns `std::nullopt`. This is a strictness guarantee and a limitation if you ever need sub-byte or very-large value interchange.
 
 ## Pinned host memory budget is a policy, not hardware capacity
@@ -25,7 +25,6 @@ The following are **extension seams only** in this tree and are **not** implemen
 - Linux or other-OS host memory provider (only `WindowsHostProvider` exists).
 - AMD ROCm/HIP accelerator provider (only NVIDIA CUDA exists).
 - Intel oneAPI / Level Zero accelerator provider (only NVIDIA CUDA exists).
-- Non-Windows filesystem backend (`StorageProvider` uses `GetDiskFreeSpaceExW` on Windows and reports `Unavailable` elsewhere).
 
 The core library builds and runs on hosts without these backends; they degrade to `Unavailable`, but they are not present.
 
@@ -35,7 +34,7 @@ The core library builds and runs on hosts without these backends; they degrade t
 
 ## Benchmarks
 
-- The only in-tree benchmark is the CLI `benchmark` command over a synthetic 64-domain runtime. There is **no separate `benchmarks/` build tree** (no `benchmarks/CMakeLists.txt`), so `MEMORY_PRESSURE_BUILD_BENCHMARKS` should remain `OFF`. The synthetic path measures the runtime, not a real device observation. No reproducible, cross-platform throughput figures are asserted by the project.
+- The benchmarks (`memory_pressure_benchmark` and the CLI `benchmark` command) use synthetic domains. They measure the runtime, not a real device observation. No reproducible, cross-platform throughput figures are asserted by the project.
 
 ## Concurrency model
 
@@ -47,8 +46,7 @@ The core library builds and runs on hosts without these backends; they degrade t
 - **Aggregate is max-driven.** `aggregate_level` is the max severity rank. A single highly-stressed domain can set the aggregate to a high level even when most domains are healthy; this is intentional, but it is a coarse model, not a balanced average (the `aggregate_score` is the weighted average, the `aggregate_level` is the max).
 - **Role weights default to 1.0.** `role_weight` is empty by default, so all tiers weight equally until configured; this is a conservative default, not a tuned topology model.
 - **Freshness is a 10 s default.** Provider freshness bounds default to 10 s. A provider that becomes silently stale is only detected at the next refresh and only if it reports a stale status or its data age exceeds the bound.
-- **Cross-tier demotion suppression only for accelerators at `High`/`Critical`.** The rule does not suppress `RequestDemotion` at `Exhausted`, and it does not model infeasibility for non-accelerator domains.
-- **`events_probe.h` is a minimal probe surface.** It is not the full event model; the runtime emits the full `events.h` model.
+- **Cross-tier demotion suppression only for accelerators.** The rule does not model infeasibility for non-accelerator domains.
 - **Recommendations, not enforcement.** Memory Pressure never moves bytes, selects objects, or enforces quota. Any guarantee of `reclaim happened` or `quota enforced` is the responsibility of the consuming fabric.
 
-See also: CUDA.md (validation scope), SERIALIZATION.md (< 2^53 bound), PROVIDERS.md (unimplemented seams), BENCHMARKS.md (methodology).
+See also: CUDA.md (validation scope), SERIALIZATION.md (strict reading), PROVIDERS.md (unimplemented seams), BENCHMARKS.md (methodology).

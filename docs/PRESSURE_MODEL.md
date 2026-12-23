@@ -32,8 +32,9 @@ escalation ordering`:
   `known` levels.
 - When a snapshot has no domains, the aggregate level is `Unknown` (see
   below).
-- A domain with no trustworthy observation resolves to `Unknown`, which the
-  admission path treats as a defer (it is not confident enough to reject, and
+- A domain that its provider reports but has never been able to read is
+  `Unknown`. (One that was read before keeps its level, marked stale.) The
+  admission path treats `Unknown` as a defer (it is not confident enough to reject, and
   not safe enough to accept).
 
 `Unknown` is deliberately not placed between `Normal` and `Exhausted`. It is
@@ -78,11 +79,12 @@ hysteresis band that prevents flapping around a single edge.
 
 ## Default policy response actions
 
-The base action list per level is a function of the resolved level
-(`initial_actions` in `runtime.cpp`). The default policy also installs
-`ResponseRule` entries for `High`/`Critical`/`Exhausted` (see POLICY.md).
+A level for which the policy has a `ResponseRule` gets the actions of that
+rule; the default policy has rules for `High`/`Critical`/`Exhausted` (see
+POLICY.md). Every other level gets the built-in actions (`initial_actions` in
+`runtime.cpp`).
 
-| Level | Base actions (runtime) |
+| Level | Built-in actions (runtime) |
 |-------|-----------------------|
 | `Normal` | `None` |
 | `Elevated` | `Warn` |
@@ -92,7 +94,7 @@ The base action list per level is a function of the resolved level
 | `Unknown` | `None` |
 
 The cross-tier policy may strip `RequestDemotion` from an accelerator at
-`High`/`Critical` when the host tier is critical or absent (CROSS_TIER.md).
+`High` or above when the host tier is critical or absent (CROSS_TIER.md).
 
 ## Aggregate level
 
@@ -101,14 +103,14 @@ all present domains (`runtime.cpp`):
 
 | Max severity rank among domains | Aggregate level |
 |-------------------------------|----------------|
-| none (no domains) | `Unknown` |
+| none (no domain with a known level) | `Unknown` |
 | >= 4 (any `Exhausted`) | `Exhausted` |
 | >= 3 (any `Critical`) | `Critical` |
 | >= 2 (any `High`) | `High` |
 | >= 1 (any `Elevated`) | `Elevated` |
 | else | `Normal` |
 
-`aggregate_score` is the role-weighted average of per-domain scores.
+`aggregate_score` is the weighted average of per-domain scores.
 
 ## String conversion
 

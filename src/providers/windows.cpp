@@ -6,7 +6,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <psapi.h>
-#pragma comment(lib, "psapi.lib")
 #endif
 
 namespace memory_pressure {
@@ -95,6 +94,9 @@ ProviderSample WindowsHostProvider::sample(std::uint64_t now_ms) {
             o.committed = priv;
             o.resident = static_cast<std::uint64_t>(pmc.WorkingSetSize);
             o.available = commitLimit >= commitTotal ? commitLimit - commitTotal : 0;
+            // Other processes share the limit: this one can grow only by what
+            // the system has left.
+            o.usable_capacity = priv + o.available;
             o.confidence = Confidence::High;
             o.provenance = Provenance::WindowsProcessMemoryInfo;
             o.validity = Validity::Valid;

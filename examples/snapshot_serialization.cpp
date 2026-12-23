@@ -12,7 +12,8 @@ int main() {
     for (int i = 0; i < 5; ++i) rt.refresh(1000 + i*100);
     auto snap = rt.current_snapshot();
     std::string json = json_dump(snapshot_to_json(*snap));
-    auto back = snapshot_from_json(json_parse(json).value());
+    const auto parsed = json_parse(json);
+    const auto back = parsed ? snapshot_from_json(*parsed) : std::nullopt;
     std::cout << "snapshot round-trip: " << (back ? "OK gen=" + std::to_string(back->generation) : "FAILED") << std::endl;
-    return 0;
+    return back ? 0 : 1;
 }

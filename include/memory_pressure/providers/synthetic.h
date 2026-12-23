@@ -57,6 +57,8 @@ public:
 
     void reset() noexcept { tick_ = 0; }
     std::uint64_t tick() const noexcept { return tick_; }
+    // The time a step stands for.  Every sample is one step, whatever its time.
+    std::uint64_t step_ms() const noexcept { return step_ms_; }
     SyntheticScenario scenario() const noexcept { return scenario_; }
 
 private:

@@ -30,7 +30,7 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 ```
 
-**CUDA support**: the CUDA provider is always compiled in but loads the NVIDIA driver/runtime dynamically at runtime, so the library builds and runs even on CPU-only machines (where it degrades to `Unavailable`). The `MEMORY_PRESSURE_ENABLE_CUDA` option is a placeholder for stricter gating; leave it on.
+**CUDA support**: the CUDA provider is always compiled in but loads the NVIDIA driver/runtime dynamically at runtime, so the library builds and runs even on CPU-only machines (where it degrades to `Unavailable`). With `MEMORY_PRESSURE_ENABLE_CUDA=OFF` it does not look for the NVIDIA libraries and always reports `Unavailable`.
 
 **Build options:**
 
@@ -40,7 +40,7 @@ cmake --build build --config Release
 | `MEMORY_PRESSURE_BUILD_TESTS` | `ON` |
 | `MEMORY_PRESSURE_BUILD_EXAMPLES` | `ON` |
 | `MEMORY_PRESSURE_BUILD_BENCHMARKS` | `ON` |
-| `MEMORY_PRESSURE_ENABLE_CUDA` | `ON` (auto-detected) |
+| `MEMORY_PRESSURE_ENABLE_CUDA` | `ON` |
 
 ## Layout
 
@@ -78,16 +78,19 @@ The `memory-pressure` executable (built when `MEMORY_PRESSURE_BUILD_CLI=ON`) sup
 | `status [--json]` | refresh and print current pressure status |
 | `snapshot [--json]` | refresh and print the latest snapshot |
 | `watch [--steps N] [--interval-ms M]` | bounded periodic refresh display |
-| `budget --domain <id> --hard B [--emergency B]` | set a governed budget |
+| `budget --domain <id> --hard B [--soft B] [--emergency B]` | show a domain as it would be under a budget |
 | `policy` | show the active policy |
 | `pressure` | show pressure levels |
-| `admit --domain <id> --bytes N` | show an admission hint |
+| `admit --domain <id> --bytes B` | show an admission hint |
 | `explain --domain <id>` | show a structured explanation |
 | `simulate --scenario <name> [--steps N]` | run a synthetic scenario |
 | `events [--json]` | collect and print events from a refresh |
 | `stats [--json]` | show runtime telemetry |
 | `selftest` | run built-in self-checks |
 | `benchmark` | run micro-benchmarks |
+| `help`, `version` | show the commands, or the version |
+
+`B` is a number of bytes, or a number with `KiB`, `MiB`, `GiB` or `TiB`. The program exits with 0 on success, 1 on a failure and 2 on a wrong command line. `status`, `domains` and the commands for one domain sample until the levels are confirmed, because a single sample shows every domain as `NORMAL`.
 
 Examples:
 
@@ -96,7 +99,7 @@ memory-pressure info
 memory-pressure status --json
 memory-pressure domains
 memory-pressure budget --domain <id> --hard 8GiB --emergency 1GiB
-memory-pressure admit --domain <id> --bytes 1073741824
+memory-pressure admit --domain <id> --bytes 1GiB
 memory-pressure simulate --scenario multi-gpu --steps 60
 memory-pressure benchmark
 ```

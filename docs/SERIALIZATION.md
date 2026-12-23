@@ -17,7 +17,7 @@ public:
 };
 ```
 
-Numbers are stored as `double`. Object key order is deterministic (a `std::map`) so serialization is stable. Primitive accessors return `std::nullopt` when the accessor does not apply rather than fabricating a value. `as_int64()` / `as_uint64()` fail when the value is not integral or is out of the target range. Object access via `operator[]`/`find`/`has` is provided.
+Integers in the range of `int64_t` and `uint64_t` are stored exactly, every other number as `double`. A copy of a `Json` is an independent value. Object key order is deterministic (a `std::map`) so serialization is stable. Primitive accessors return `std::nullopt` when the accessor does not apply rather than fabricating a value. `as_int64()` / `as_uint64()` fail when the value is not integral or is out of the target range. Object access via `operator[]`/`find`/`has` is provided.
 
 ## Strict parser limits
 
@@ -28,11 +28,11 @@ struct JsonParseLimits {
     std::size_t max_depth = 128;             // nesting depth
     std::size_t max_bytes = 4 * 1024 * 1024; // total parse input bytes
     std::size_t max_string = 1024 * 1024;    // single string length
-    bool reject_non_finite = true;           // reject NaN / Infinity literals
+    bool reject_non_finite = true;           // false: a number beyond double reads as infinity
 };
 ```
 
-The parser enforces them directly: an extra trailing character fails (`if (!p.at_end()) return nullopt`), a number that parses to a non-finite double is rejected when `reject_non_finite` is set, and the serializer (`json_serialize`) returns `std::nullopt` if it would emit NaN/infinity. `json_dump` is the convenience variant that always returns a string (emitting `"null"` for a non-finite value).
+The parser enforces them directly: an extra trailing character fails (`if (!p.at_end()) return nullopt`), an object that names a member twice is refused, a number beyond the range of `double` is rejected when `reject_non_finite` is set, and the serializer (`json_serialize`) returns `std::nullopt` if it would emit NaN/infinity. `json_dump` is the convenience variant that always returns a string (emitting `"null"` for a non-finite value).
 
 ## Schema versions
 
@@ -45,16 +45,16 @@ Each wire format carries a schema version literal; a reader refuses a document w
 | `kEventSchemaVersion` | 1 | `event_to_json` |
 | `kTraceSchemaVersion` | 1 | `trace_from_json` |
 
-These constants are bumped when the wire format changes. For example `policy_from_json` returns `std::nullopt` if the `schema` field is missing or not equal to `kPolicySchemaVersion`, and `snapshot_from_json`/`trace_from_json` do the same for their own schemas. `budget_from_json`, `observation_from_json`, and `domain_state_from_json` validate their structure without a top-level schema key.
+These constants are bumped when the wire format changes. For example `policy_from_json` returns `std::nullopt` if the `schema` field is missing or not equal to `kPolicySchemaVersion`, and `snapshot_from_json`/`trace_from_json` do the same for their own schemas. `budget_from_json` and `observation_from_json` validate their structure without a top-level schema key.
 
 ## Strict validation
 
 Beyond JSON well-formedness, the semantic layer validates the content:
 
-- **Non-finite numbers.** `write_double` rejects a number that is not finite; the parser rejects NaN/infinity literals.
-- **Malformed input.** A non-object, a missing required field, or a wrong-type field returns `std::nullopt`. For example `observation_from_json` requires a valid `id` hex string and integer capacity fields; `policy_from_json` requires `version`, `name`, and the full `thresholds` object.
+- **Non-finite numbers.** The readers reject a number that is not finite; the parser rejects NaN/infinity literals.
+- **Malformed input.** A non-object, a missing required field, a field of the wrong type, an unknown name of a level, action, type or status, or a number that does not fit its field returns `std::nullopt`. No such value is replaced by a default. An optional field that is absent keeps its default. For example `observation_from_json` requires a valid `id` hex string; `policy_from_json` requires `version` and the full `thresholds` object, and every response rule needs a `level`.
 - **Oversized input.** The parse limits cap input size; the readers then validate the semantics (e.g. `validate_policy`, `validate_budget`) and reject impossible values.
-- **Duplicate domain ids.** `snapshot_from_json` keeps a `seen` list and returns `std::nullopt` if two domains share an id. `PressureDomainId::from_hex` requires exactly 32 hex characters, so a forged/wrong-length id fails. The `adversarial_snapshot_forged_ids` test exercises this.
+- **Duplicate domain ids.** `snapshot_from_json` returns `std::nullopt` if two domains share an id. `PressureDomainId::from_hex` requires exactly 32 hex characters, so a forged/wrong-length id fails. The `adversarial_snapshot_forged_ids` test exercises this.
 
 Every `..._from_json` that can produce an invalid semantic object ends by running its validator (`validate_policy`, `validate_budget`) and returning `std::nullopt` on failure.
 
@@ -75,11 +75,9 @@ The `serialize.h` surface is symmetric for the model types that need persistence
 
 These are used by the CLI `status --json` / `snapshot --json` / `policy` / `events --json` / `stats --json` outputs and by the trace replay / policy & snapshot serialization examples.
 
-## Round-trip and the <2^53 capacity bound
+## Round-trip
 
-Capacity fields are stored as `Json(std::int64_t)` and read back with `as_uint64()`. Because `Json` stores numbers as `double`, an integer is preserved exactly only while it is below 2^53 (9,007,199,254,740,992). `Json::as_uint64` rejects values above that bound explicitly (`if (v > 9007199254740992.0) return nullopt`).
-
-The practical consequence: **capacities through ~9 PiB round-trip losslessly**. That exceeds any realistic device or host capacity today, but the bound is real and documented. Cache, snapshot, and trace round-trips are exact below it; value above it are **not** representable losslessly and are rejected by the reader rather than silently truncated. See LIMITATIONS.md.
+Capacities, counters and timestamps are written and read back exactly over the whole range of `uint64_t`. A program that reads this JSON with numbers of type `double` sees integers above 2^53 (9,007,199,254,740,992) rounded.
 
 ## Example
 

@@ -1,11 +1,8 @@
 #include "memory_pressure/providers/storage.h"
 
+#include <filesystem>
 #include <string>
-
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#endif
+#include <system_error>
 
 namespace memory_pressure {
 
@@ -19,35 +16,31 @@ ProviderSample StorageProvider::sample(std::uint64_t now_ms) {
     out.sampled_at_ms = now_ms;
     out.status = ProviderStatus::Healthy;
 
-#ifdef _WIN32
-    ULARGE_INTEGER freeAvailable, total, totalFree;
-    const std::wstring wpath(path_.begin(), path_.end());
-    if (!GetDiskFreeSpaceExW(wpath.c_str(), &freeAvailable, &total, &totalFree)) {
+    std::error_code ec;
+    const std::filesystem::space_info space =
+        std::filesystem::space(std::filesystem::path(std::u8string(path_.begin(), path_.end())), ec);
+    if (ec) {
         out.status = ProviderStatus::Unavailable;
-        out.error = "GetDiskFreeSpaceExW failed";
+        out.error = "cannot read the free space of " + path_ + " (error " + std::to_string(ec.value()) + ")";
         return out;
     }
-    const std::uint64_t totalBytes = total.QuadPart;
-    const std::uint64_t freeBytes = totalFree.QuadPart;
     DomainObservation o;
     o.id = PressureDomainId{0x73746F72ULL, PressureDomainId::fnv1a("storage::" + path_)};
     o.type = type_;
     o.provider = name();
     o.native_resource_id = resource_id_;
-    o.total_capacity = totalBytes;
-    o.committed = totalBytes >= freeBytes ? totalBytes - freeBytes : 0;
+    // Capacity and free space both as this process sees them.  The space left
+    // on the whole disk may be more than a quota lets it use.
+    o.total_capacity = space.capacity;
+    o.available = space.available;
+    o.committed = space.capacity >= space.available ? space.capacity - space.available : 0;
     o.resident = o.committed;
-    o.available = freeBytes;
     o.confidence = Confidence::High;
     o.provenance = Provenance::Filesystem;
     o.validity = Validity::Valid;
     o.observed_at_ms = now_ms;
     o.detail = "path=" + path_;
     out.observations.push_back(std::move(o));
-#else
-    out.status = ProviderStatus::Unavailable;
-    out.error = "storage provider unimplemented on this platform";
-#endif
     return out;
 }
 

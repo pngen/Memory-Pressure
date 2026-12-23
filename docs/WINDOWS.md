@@ -54,6 +54,7 @@ The observation is stamped `Authoritative` with `provenance = WindowsPerformance
 - `committed = pmc.PrivateUsage`
 - `resident = pmc.WorkingSetSize`
 - `available = commitLimit - commitTotal`
+- `usable_capacity = committed + available`: other processes use the rest of the limit, so this process cannot
 
 This observation is stamped `High` (not `Authoritative`) with `provenance = WindowsProcessMemoryInfo`, because private usage is an approximation of this process commit rather than a system-wide truth.
 

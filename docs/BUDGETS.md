@@ -29,9 +29,9 @@ struct Budget {
 | Field | Meaning |
 |-------|---------|
 | `hard_capacity` | the governed ceiling (may be **lower** than the physical maximum). `0` means **ungoverned**. |
-| `soft_capacity` | optional soft limit; above this triggers soft pressure. |
+| `soft_capacity` | optional soft limit; a domain with more committed than this is at least `Elevated`. |
 | `emergency_reserve_bytes` | convenience amount held aside for emergencies. |
-| `minimum_free_reserve` | a hard floor that must remain free. |
+| `minimum_free_reserve` | a hard floor that must remain free. The reserves count towards it. |
 | `reclaim_target` | desired bytes to reclaim under stress. |
 | `demotion_target` | desired bytes to demote under stress. |
 | `admission_headroom` | headroom reserved for new work. |
@@ -50,7 +50,7 @@ reserves:
 | Method | Definition |
 |--------|-----------|
 | `reserve_bytes()` | sum of `emergency_reserve_bytes` plus each reserve's bytes. |
-| `usable_capacity()` | `hard_capacity - reserve_bytes()`, floored at 0. |
+| `usable_capacity()` | `hard_capacity - max(reserve_bytes(), minimum_free_reserve)`, floored at 0. |
 | `available(committed)` | `usable_capacity() - committed`, floored at 0. |
 
 > `usable_capacity` is the capacity actually available for general allocation
@@ -120,7 +120,8 @@ rt.clear_budget(domain_id);                     // remove governance
 
 `set_budget` validates the budget first and returns `std::optional<std::string>`
 describing the first problem, or leaves it unchanged on invalidity. The CLI
-`budget --domain <id> --hard <bytes> [--emergency <bytes>]` wraps this.
+`budget --domain <id> --hard <bytes> [--soft <bytes>] [--emergency <bytes>]`
+shows a domain as it would be under a budget.
 
 ## Validation
 
@@ -151,9 +152,10 @@ Once a domain is governed, the budget participates in the interpretation pipelin
 - **Reserve deficit.** If `committed > usable_capacity`, the reserve-deficit
   component of the score is non-zero.
 - **Available capacity.** `available = usable_capacity - committed` (0 when over).
-- **Relief targets.** `relief_bytes_for(level, budget)` derives the
-  reclaim/demotion target from `reclaim_target` / `demotion_target` or a
-  fraction of hard capacity when a target is not set.
+- **Relief targets.** A reclaim asks for `reclaim_target` and a demotion for
+  `demotion_target`. When the target is not set, or the domain has no budget,
+  it is 1/8 (`High`), 1/4 (`Critical`) or 1/2 (`Exhausted`) of the total
+  capacity. It is never more than what is committed.
 - **Admission gating.** `DomainState::budget.admission_headroom` is compared
   with `available` in `admit()` to decide whether a reserve is available.
 

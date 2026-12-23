@@ -25,7 +25,7 @@ public:
 
     // Feed a raw level at the given time.  Returns the resolved level.
     PressureLevel update(PressureLevel raw, std::uint64_t now_ms);
-    // The currently resolved level (Unknow before first observation).
+    // The currently resolved level (NORMAL before the first observation).
     PressureLevel current() const noexcept { return level_; }
     bool in_hold() const noexcept { return pending_ != PressureLevel::Unknown; }
     std::uint32_t pending_observations() const noexcept { return pending_obs_; }

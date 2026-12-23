@@ -24,7 +24,9 @@ struct PressureTrace {
 
 // A provider that replays a recorded trace frame-by-frame.  Registering a
 // TraceProvider on a fresh runtime and calling refresh() once per frame
-// reproduces the original pressure transitions deterministically.
+// reproduces the original pressure transitions deterministically.  The worst
+// provider health recorded in a frame is the health of the replay.  After the
+// last frame it reports Unavailable, so the last state is kept, marked stale.
 class TraceProvider : public Provider {
 public:
     explicit TraceProvider(std::shared_ptr<const PressureTrace> trace);

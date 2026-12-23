@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <unordered_map>
 
 namespace memory_pressure {
 
@@ -120,6 +121,12 @@ std::optional<std::string> validate_policy(const PressurePolicy& p) noexcept {
         !wok(w.reclaimable_deficit) || !wok(w.confidence_penalty) || !wok(w.stale_penalty)) {
         return "scoring weights must be finite and non-negative";
     }
+    if (!wok(p.aggregate.bottleneck_penalty) || !wok(p.aggregate.reserve_exhaustion_penalty) ||
+        !wok(p.aggregate.response_feasibility_penalty) ||
+        !std::all_of(p.aggregate.role_weight.begin(), p.aggregate.role_weight.end(),
+                     [&](const auto& role) { return wok(role.second); })) {
+        return "aggregate weights must be finite and non-negative";
+    }
 
     if (p.max_queued_events == 0) {
         return "max_queued_events must be positive";
@@ -173,6 +180,9 @@ PressureScore score_domain(double utilization, bool governed, double free_fracti
                            double reserve_deficit_fraction, double growth_factor,
                            int allocation_failures, Confidence confidence,
                            Validity validity, const ScoreWeights& w) {
+    // Without a budget the caller passes the provider's own free fraction and
+    // no reserve deficit, so the components mean the same in both cases.
+    (void)governed;
     PressureScore s;
     s.score_version = 1;
 
@@ -184,12 +194,6 @@ PressureScore score_domain(double utilization, bool governed, double free_fracti
     s.allocation_failure_component = af;
     s.confidence_penalty = confidence_penalty(confidence);
     s.stale_penalty = validity_penalty(validity);
-
-    if (!governed) {
-        // Ungoverned: report utilization but do not weight free/reserve deficit
-        // against a nonexistent budget; treat them conservatively at zero.
-        s.free_deficit_component = clamp01(1.0 - free_fraction);
-    }
 
     const double comps[] = {
         s.utilization_component, s.free_deficit_component, s.reserve_deficit_component,
@@ -216,6 +220,8 @@ TrendEstimator::TrendEstimator(std::size_t window_samples, std::uint64_t max_win
     : window_samples_(window_samples), max_window_age_ms_(max_window_age_ms) {}
 
 void TrendEstimator::add_sample(std::uint64_t committed, std::uint64_t timestamp_ms) {
+    // The clock went back: the samples so far have no place on the new time line.
+    if (!samples_.empty() && timestamp_ms < samples_.back().t_ms) samples_.clear();
     std::uint64_t cutoff = max_window_age_ms_ > timestamp_ms ? 0 : timestamp_ms - max_window_age_ms_;
     while (!samples_.empty() && samples_.front().t_ms < cutoff) samples_.pop_front();
     samples_.push_back(Sample{timestamp_ms, committed});
@@ -248,7 +254,7 @@ TrendEstimate TrendEstimator::estimate() const noexcept {
     else if (out.rate < -eps) out.direction = TrendDirection::Falling;
     else out.direction = TrendDirection::Flat;
     double r2 = varc > 0.0 ? (cov * cov) / (var * varc) : 0.0;
-    if (r2 < 0.0) r2 = 0.0; if (r2 > 1.0) r2 = 1.0;
+    r2 = clamp01(r2);
     double span_frac = static_cast<double>(n) / static_cast<double>(std::max<std::size_t>(window_samples_, 1));
     out.confidence = clamp01(std::sqrt(r2) * std::min(1.0, span_frac));
     return out;
@@ -311,6 +317,9 @@ PressureLevel HysteresisState::update(PressureLevel raw, std::uint64_t now_ms) {
         level_ = raw; pending_ = PressureLevel::Unknown; pending_obs_ = 0;
         return level_;
     }
+    // A clock that went back restarts the wait.  The difference below is
+    // unsigned: without this it would wrap and end every wait at once.
+    if (now_ms < pending_since_ms_) pending_since_ms_ = now_ms;
     if (pending_ != raw) {
         pending_ = raw; pending_obs_ = 1; pending_since_ms_ = now_ms;
     } else {
@@ -319,7 +328,7 @@ PressureLevel HysteresisState::update(PressureLevel raw, std::uint64_t now_ms) {
     if (pending_obs_ > cfg_.max_debounce_observations) pending_obs_ = cfg_.max_debounce_observations;
 
     const bool obs_ok = pending_obs_ >= cfg_.min_dwell_observations;
-    const bool time_ok = (now_ms - pending_since_ms_) >= cfg_.min_dwell_duration_ms;
+    const bool time_ok = static_cast<double>(now_ms - pending_since_ms_) >= cfg_.min_dwell_duration_ms;
     const double wait = escalating ? cfg_.escalation_delay_ms : cfg_.recovery_delay_ms;
     const bool delay_ok = static_cast<double>(now_ms - pending_since_ms_) >= wait;
 
@@ -361,6 +370,11 @@ Subscription::Subscription(SubscriptionFilter filter, std::size_t max_queue,
 
 Subscription::~Subscription() = default;
 
+namespace {
+// How many callbacks the current thread is inside of.
+thread_local int t_callback_depth = 0;
+}
+
 bool Subscription::matches(const PressureEvent& e) const {
     if (!filter_.domains.empty()) {
         if (!e.domain) return false;
@@ -369,6 +383,10 @@ bool Subscription::matches(const PressureEvent& e) const {
     if (!filter_.event_types.empty() &&
         std::find(filter_.event_types.begin(), filter_.event_types.end(), e.type) == filter_.event_types.end()) {
         return false;
+    }
+    if (!filter_.domain_types.empty()) {
+        if (!e.domain_type) return false;
+        if (std::find(filter_.domain_types.begin(), filter_.domain_types.end(), *e.domain_type) == filter_.domain_types.end()) return false;
     }
     if (!filter_.severities.empty()) {
         bool ok = false;
@@ -380,22 +398,50 @@ bool Subscription::matches(const PressureEvent& e) const {
     return true;
 }
 
-bool Subscription::push(const PressureEvent& e) {
+bool Subscription::push(const PressureEvent& e, std::uint64_t* lost) {
+    if (lost) *lost = 0;
     if (!matches(e)) return false;
     std::unique_lock<std::mutex> lk(mutex_);
     if (closed_) return false;
-    if (queue_.size() >= max_queue_) {
-        if (overflow_policy_ == EventOverflowPolicy::Reject) { ++rejected_; return false; }
-        if (overflow_policy_ == EventOverflowPolicy::DropNewest) { ++dropped_; return false; }
-        // DropOldest
-        queue_.pop_front(); ++dropped_;
-    }
-    queue_.push_back(e);
-    ++delivered_;
+    bool overflow = queue_.size() >= max_queue_;
+    const bool evict = overflow && overflow_policy_ == EventOverflowPolicy::DropOldest && !queue_.empty();
+    if (evict) queue_.pop_front();
+    const bool queued = !overflow || evict;
+    if (queued) queue_.push_back(e);
     auto cb = callback_;
+    // Whatever the queue has no room for has reached the callback, if there is one.
+    if (overflow && !cb) {
+        ++(overflow_policy_ == EventOverflowPolicy::Reject ? rejected_ : dropped_);
+        if (lost) *lost = 1;
+    }
+    if (!queued && !cb) return false;
+    ++delivered_;
+    if (!cb) return true;
+
+    ++callbacks_running_;
     lk.unlock();
-    if (cb) cb(e);
+    ++t_callback_depth;
+    try {
+        cb(e);
+    } catch (...) {
+        // One subscriber's error is not the publisher's, nor the other subscribers'.
+        ++callback_failures_;
+    }
+    --t_callback_depth;
+    cb = nullptr;   // what the callback holds is released before close() returns
+    lk.lock();
+    --callbacks_running_;
+    callbacks_done_.notify_all();
     return true;
+}
+
+void Subscription::set_max_queue(std::size_t max_queue) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    max_queue_ = max_queue;
+    while (queue_.size() > max_queue_) {
+        queue_.pop_front();
+        if (!callback_) ++dropped_;
+    }
 }
 
 bool Subscription::try_pop(PressureEvent& out) {
@@ -417,9 +463,11 @@ void Subscription::set_callback(std::function<void(const PressureEvent&)> cb) {
 }
 
 void Subscription::close() {
-    std::lock_guard<std::mutex> lk(mutex_);
+    std::unique_lock<std::mutex> lk(mutex_);
     closed_ = true;
     callback_ = nullptr;
+    // Inside a callback this would wait for the caller itself.
+    if (t_callback_depth == 0) callbacks_done_.wait(lk, [this] { return callbacks_running_ == 0; });
 }
 
 bool Subscription::closed() const {
@@ -446,23 +494,20 @@ DomainState* Snapshot::find_domain(const PressureDomainId& domain_id) noexcept {
 
 SnapshotDiff diff_snapshots(const Snapshot& a, const Snapshot& b) {
     SnapshotDiff d;
-    auto find_state = [](const Snapshot& s, const PressureDomainId& id) -> const DomainState* {
-        for (const auto& x : s.domains) if (x.id == id) return &x;
-        return nullptr;
-    };
-    for (const auto& s : a.domains) if (!find_state(b, s.id)) d.removed_domains.push_back(s.id);
-    for (const auto& s : b.domains) if (!find_state(a, s.id)) d.added_domains.push_back(s.id);
+    std::unordered_map<PressureDomainId, const DomainState*, PressureDomainIdHash> before, after;
+    for (const auto& s : a.domains) before.emplace(s.id, &s);
+    for (const auto& s : b.domains) after.emplace(s.id, &s);
+    for (const auto& s : a.domains) if (!after.contains(s.id)) d.removed_domains.push_back(s.id);
     for (const auto& s : b.domains) {
-        const DomainState* pa = find_state(a, s.id);
-        if (pa) {
-            if (pa->level != s.level) d.level_changed.push_back(s.id);
-            if ((pa->budget.hard_capacity != s.budget.hard_capacity) || (pa->budget.reserve_bytes() != s.budget.reserve_bytes())) {
-                d.budget_changed.push_back(s.id.to_hex());
-            }
-            if (pa->budget.reserve_bytes() != s.budget.reserve_bytes()) d.reserve_changed.push_back(s.id);
-        }
+        const auto it = before.find(s.id);
+        if (it == before.end()) { d.added_domains.push_back(s.id); continue; }
+        const DomainState& pa = *it->second;
+        if (pa.level != s.level) d.level_changed.push_back(s.id);
+        if (!(pa.budget == s.budget)) d.budget_changed.push_back(s.id.to_hex());
+        if (pa.budget.reserve_bytes() != s.budget.reserve_bytes()) d.reserve_changed.push_back(s.id);
     }
-    d.aggregate_changed = (a.aggregate_level != b.aggregate_level) || (a.aggregate_score != b.aggregate_score);
+    d.aggregate_changed = a.aggregate_level != b.aggregate_level ||
+                          std::fabs(a.aggregate_score - b.aggregate_score) >= kMaterialScoreChange;
     d.policy_changed = a.policy_version != b.policy_version;
     d.provider_health_changed = (a.provider_health != b.provider_health);
     return d;

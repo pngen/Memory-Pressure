@@ -14,7 +14,7 @@ the neighbouring enter threshold produces hysteresis.
 |-------|---------|---------|
 | `normal_exit` | 0.40 | leave ELEVATED -> NORMAL |
 | `elevated_enter` | 0.60 | enter ELEVATED |
-| `elevated_exit` | 0.50 | leave ELEVATED -> NORMAL |
+| `elevated_exit` | 0.50 | upper bound for `normal_exit`; no transition uses it |
 | `high_enter` | 0.85 | enter HIGH |
 | `high_exit` | 0.78 | leave HIGH -> ELEVATED |
 | `critical_enter` | 0.92 | enter CRITICAL |
@@ -37,15 +37,13 @@ The band between an exit threshold and the next enter threshold is **sticky**
 | -> HIGH | `utilization >= high_enter` |
 | -> CRITICAL | `utilization >= critical_enter` |
 | -> EXHAUSTED | `utilization >= exhausted_enter` |
-| ELEVATED -> NORMAL | `utilization <= elevated_exit` |
+| ELEVATED -> NORMAL | `utilization <= normal_exit` |
 | HIGH -> ELEVATED | `utilization <= high_exit` |
 | CRITICAL -> HIGH | `utilization <= critical_exit` |
 | EXHAUSTED -> CRITICAL | `utilization <= exhausted_exit` |
 
-Note the `normal_exit` field (0.40) is the threshold at which an ELEVATED domain
-returns to NORMAL in the raw classifier. The runtime also exposes the default
-`elevated_exit` (0.50) as the exit for ELEVATED generally; the classifier in
-`core.cpp` uses `normal_exit` for `Elevated -> Normal`.
+A domain with more committed than the `soft_capacity` of its budget is at least
+`Elevated`, whatever its utilization.
 
 ## Band-stickness
 
@@ -93,7 +91,7 @@ The default set is deliberately conservative and back-loaded:
 - `exhausted_enter = 0.985` -- `Exhausted` is reserved for effectively full
   utilization.
 
-Because `soft_capacity` and `minimum_free_reserve` (BUDGETS.md) subtract from
+Because the reserves and `minimum_free_reserve` (BUDGETS.md) are taken off the
 usable capacity first, a domain can reach these utilization thresholds even
 while the raw device still reports free bytes.
 

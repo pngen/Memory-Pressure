@@ -1,7 +1,9 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -39,7 +41,7 @@ struct RuntimeStats {
     std::uint64_t policy_changes = 0;
     std::uint64_t generation_changes = 0;
     std::uint64_t refresh_latency_us = 0;
-    std::uint64_t query_count = 0;
+    std::uint64_t query_count = 0;             // admit, backpressure, explain and response_for calls
 };
 
 // The main runtime.  Coordinates providers, budgets, policy, hysteresis,
@@ -97,18 +99,15 @@ public:
     DomainResponse response_for(const PressureDomainId& id) const;
 
     // --- Telemetry ---
-    const RuntimeStats& stats() const noexcept { return stats_; }
+    // A copy of the counters, taken at one moment.
+    RuntimeStats stats() const;
 
     // --- Bounds ---
-    void set_history_limit(std::size_t n) noexcept { history_limit_ = n; }
+    // How many snapshots snapshot_by_id() can look up (the newest n).
+    void set_history_limit(std::size_t n);
 
 private:
     struct DomainRuntimeState {
-        DomainType type = DomainType::Unknown;
-        std::string provider;
-        std::string native_resource_id;
-        Budget budget;
-        bool governed = false;
         std::uint64_t entered_level_at_ms = 0;
         std::uint64_t peak_level_rank = 0;
         HysteresisState hysteresis;
@@ -117,21 +116,21 @@ private:
             : hysteresis(cfg), trend(win) {}
     };
 
-    void append_trace(const Snapshot& snap);
+    const DomainState* query(const PressureDomainId& id, std::shared_ptr<const Snapshot>& snap) const;
 
     mutable std::mutex refresh_mutex_;
-    mutable std::mutex current_mutex_;       // guards current_snapshot_
+    mutable std::mutex current_mutex_;       // guards current_snapshot_, history_, history_limit_
     mutable std::mutex policy_mutex_;        // guards policy_ (the pointer; a policy itself is immutable)
     std::shared_ptr<const PressurePolicy> policy_;
     std::shared_ptr<const Snapshot> current_snapshot_;
+    std::shared_ptr<const PressurePolicy> refreshed_policy_;   // policy of the last refresh (refresh_mutex_)
 
     // Budget configuration (written by set_budget, read by refresh).
     mutable std::mutex config_mutex_;
     std::unordered_map<PressureDomainId, Budget, PressureDomainIdHash> budgets_;
 
-    std::unordered_map<PressureDomainId, std::shared_ptr<Provider>, PressureDomainIdHash> providers_;
+    std::map<std::string, std::shared_ptr<Provider>> providers_;   // by name, polled in this order
     std::unordered_map<PressureDomainId, DomainRuntimeState, PressureDomainIdHash> domain_states_;
-    std::map<std::string, ProviderStatus> provider_health_;
 
     mutable std::mutex registry_mutex_;       // protects providers_, subscriptions_
     std::vector<std::shared_ptr<Subscription>> subscriptions_;
@@ -144,7 +143,7 @@ private:
     std::uint64_t event_id_ = 0;
     mutable std::mutex stats_mutex_;
     mutable RuntimeStats stats_;
-    std::vector<PressureEvent> trace_events_;
+    std::atomic<std::uint64_t> lost_events_{0};   // since the last snapshot
 };
 
 } // namespace memory_pressure

@@ -8,6 +8,7 @@
 // Budgets and reserves are plain data; the runtime applies policy on top of
 // them.
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -65,9 +66,7 @@ struct Reserve {
     std::string name;
     std::uint64_t bytes = 0;
 
-    constexpr bool operator==(const Reserve& o) const noexcept {
-        return kind == o.kind && name == o.name && bytes == o.bytes;
-    }
+    bool operator==(const Reserve& o) const = default;
 };
 
 // A governed budget for a single pressure domain.
@@ -96,9 +95,10 @@ struct Budget {
     }
 
     // The capacity that is actually available for general allocation after
-    // reserves are set aside.
+    // reserves are set aside.  minimum_free_reserve is a floor under that: the
+    // reserves count towards it, and what they lack is held back as well.
     std::uint64_t usable_capacity() const noexcept {
-        const std::uint64_t res = reserve_bytes();
+        const std::uint64_t res = (std::max)(reserve_bytes(), minimum_free_reserve);
         return hard_capacity >= res ? hard_capacity - res : 0;
     }
 
@@ -108,17 +108,7 @@ struct Budget {
         return committed < usable ? usable - committed : 0;
     }
 
-    constexpr bool operator==(const Budget& o) const noexcept {
-        return hard_capacity == o.hard_capacity &&
-               soft_capacity == o.soft_capacity &&
-               reserve_bytes() == o.reserve_bytes() &&
-               emergency_reserve_bytes == o.emergency_reserve_bytes &&
-               minimum_free_reserve == o.minimum_free_reserve &&
-               reclaim_target == o.reclaim_target &&
-               demotion_target == o.demotion_target &&
-               admission_headroom == o.admission_headroom &&
-               owner == o.owner && version == o.version;
-    }
+    bool operator==(const Budget& o) const = default;
 };
 
 // Validate a budget for internal consistency.  Returns an empty optional when

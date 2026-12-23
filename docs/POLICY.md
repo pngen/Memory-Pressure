@@ -28,11 +28,11 @@ struct PressurePolicy {
 | `weights` | see below | normalized score weights. |
 | `aggregate` | see below | cross-domain aggregation configuration. |
 | `freshness` | see below | provider freshness bounds. |
-| `response_rules` | High / Critical / Exhausted | level-to-action rules. |
-| `max_queued_events` | 4096 | global event bound. |
+| `response_rules` | High / Critical / Exhausted | level-to-action rules; the first rule for a level counts. |
+| `max_queued_events` | 4096 | bound on the event queue of each subscription. |
 | `max_relief_bytes` | `uint64_t max` | bound on relief requests. |
 
-`revision()` produces a stable identifier for the policy, and `operator==` compares `version`, `name`, and the enter thresholds (`elevated_enter`, `high_enter`, `critical_enter`, `exhausted_enter`).
+`revision()` returns `<name>@<version>-<hash>`; the hash covers every setting. `operator==` compares every field.
 
 ## Scoring weights
 
@@ -84,13 +84,13 @@ Per-component values are exposed on `PressureScore` (and on `DomainState`) so a 
 
 | Field | Default | Meaning |
 |-------|---------|---------|
-| `consider_hierarchy` | true | consider the tier hierarchy. |
+| `consider_hierarchy` | true | apply `role_weight`. |
 | `role_weight` | (empty) | role multiplier map over `TierRole`; default 1.0 for absent roles. |
-| `bottleneck_penalty` | 1.0 | extra weight on the max-criticality domain. |
-| `reserve_exhaustion_penalty` | 1.25 | extra weight if a critical domain is reserve-exhausted. |
-| `response_feasibility_penalty` | 0.75 | discount if a response is infeasible. |
+| `bottleneck_penalty` | 1.0 | weight factor of the domains at the highest level above `Normal`. |
+| `reserve_exhaustion_penalty` | 1.25 | weight factor of a `Critical` or `Exhausted` domain with nothing available. |
+| `response_feasibility_penalty` | 0.75 | weight factor of a domain whose demotion was removed as infeasible. |
 
-`aggregate_level` is the max severity rank over present domains; `aggregate_score` is the role-weighted average of per-domain scores (see PRESSURE_MODEL.md). The role-weight map is serialized as a JSON object keyed by `TierRole` name (e.g. `ROOT`, `ACCELERATOR`, `STAGING`, `PERSISTENT`, `BUFFER`).
+`aggregate_level` is the max severity rank over present domains; `aggregate_score` is the weighted average of per-domain scores, with the product of these factors as the weight of a domain (see PRESSURE_MODEL.md). The role-weight map is serialized as a JSON object keyed by `TierRole` name (e.g. `ROOT`, `ACCELERATOR`, `STAGING`, `PERSISTENT`, `BUFFER`).
 
 ## Provider freshness
 
@@ -99,7 +99,7 @@ Per-component values are exposed on `PressureScore` (and on `DomainState`) so a 
 | Field | Default | Meaning |
 |-------|---------|---------|
 | `default_max_age_us` | 10,000,000 (10 s) | default freshness bound in microseconds. |
-| `per_provider_max_age_us` | (empty) | per-provider name -> bound overrides. |
+| `per_provider_max_age_us` | (empty) | per-provider name -> bound overrides. A key without `:` also covers the providers of that kind: `storage` covers `storage:<path>`. |
 
 A provider that exceeds its freshness bound is treated as `stale`; the snapshot sets `stale_data` and the runtime retains previously observed domains as stale rather than deleting them (see ARCHITECTURE.md).
 
@@ -113,7 +113,7 @@ A `ResponseRule` maps a `PressureLevel` to a list of `ResponseAction`s. The defa
 | `Critical` | `RequestDemotion`, `RequestReclaim`, `ReduceAdmission`, `Throttle` |
 | `Exhausted` | `EmergencyStopGrowth`, `RequestReclaim`, `RequestDemotion`, `RejectNewWork` |
 
-These are recommendations. The runtime also produces a base action list per level independently (see PRESSURE_MODEL.md), and the cross-tier policy can strip `RequestDemotion` (CROSS_TIER.md). `max_relief_bytes` caps the relief the runtime will request. `max_queued_events` bounds queued events.
+These are recommendations. A level without a rule gets the built-in actions (see PRESSURE_MODEL.md), and the cross-tier policy can strip `RequestDemotion` (CROSS_TIER.md). `max_relief_bytes` caps the relief the runtime will request.
 
 ## Atomic replacement
 
@@ -124,7 +124,7 @@ These are recommendations. The runtime also produces a base action list per leve
 3. The new policy is swapped into `policy_` as `shared_ptr<const PressurePolicy>`.
 4. `stats_.policy_changes` is bumped.
 
-Because the policy is an immutable shared pointer, concurrent readers see either the old or the new policy, never a partially-constructed one. Change is detected via `diff_snapshots` (`policy_changed` when `policy_version` differs).
+Because the policy is an immutable shared pointer, concurrent readers see either the old or the new policy, never a partially-constructed one. The next `refresh()` compares it with the policy it used before and, when any setting differs, emits `PolicyChanged` and raises the generation.
 
 ## Validation
 
@@ -132,7 +132,7 @@ Because the policy is an immutable shared pointer, concurrent readers see either
 
 - All `Thresholds` values are finite and in `[0,1]`.
 - The `Thresholds` ordering is non-decreasing (THRESHOLDS.md).
-- All `ScoreWeights` are finite and non-negative.
+- All `ScoreWeights`, the aggregate factors and the role weights are finite and non-negative.
 - `max_queued_events` > 0.
 - `min_dwell_observations` > 0.
 

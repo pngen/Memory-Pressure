@@ -21,7 +21,7 @@ public:
 };
 ```
 
-- `name()` is the stable provider identity (e.g. `"windows"`, `"cuda.driver"`, `"storage"`, `"synthetic"`, `"trace"`). It is used as the provider health key and, via `"provider::" + name()`, as the provider registration key.
+- `name()` is the stable provider identity (e.g. `"windows"`, `"cuda.driver"`, `"storage:D:/data"`, `"synthetic"`, `"trace"`). It is used as the provider health key and as the provider registration key.
 - `supported()` reports whether the provider can function in the current build/runtime (e.g. CUDA present, platform is Windows).
 - `sample(now_ms)` performs one poll and returns a `ProviderSample`.
 
@@ -35,7 +35,7 @@ Providers are kept intentionally simple and stateless with respect to pressure: 
 |----------|----------|-------|----------|-----------------|
 | Windows host | `windows` | `WindowsHostProvider` | Windows | `HOST_MEMORY`, `SYSTEM_COMMIT`, `PROCESS_COMMIT` |
 | CUDA device | `cuda.driver` | `CudaDeviceProvider` | Windows/Linux w/ NVIDIA | `ACCELERATOR_MEMORY` (one per device) |
-| Filesystem | `storage` | `StorageProvider` | Windows | `FILE_BACKED_MEMORY` or `PERSISTENT_STORAGE_CAPACITY` |
+| Filesystem | `storage:<path>` | `StorageProvider` | any | `FILE_BACKED_MEMORY` or `PERSISTENT_STORAGE_CAPACITY` |
 | Synthetic | `synthetic` | `SyntheticProvider` | any | caller-defined |
 | Trace replay | `trace` | `TraceProvider` | any | recorded frames |
 
@@ -49,7 +49,7 @@ Providers are kept intentionally simple and stateless with respect to pressure: 
 
 ### Storage provider
 
-`StorageProvider(path, type, resource_id)` observes a mount point via the OS filesystem API (`GetDiskFreeSpaceExW` on Windows) and maps it to a `FILE_BACKED_MEMORY` or `PERSISTENT_STORAGE_CAPACITY` domain. Domain identity is derived from the path. On non-Windows platforms it reports `Unavailable`.
+`StorageProvider(path, type, resource_id)` observes the file system that holds `path` (UTF-8) with `std::filesystem::space` and maps it to a `FILE_BACKED_MEMORY` or `PERSISTENT_STORAGE_CAPACITY` domain. Domain identity and provider name are derived from the path, so one runtime can watch several file systems. Capacity and free space are those this process may use, so a quota counts.
 
 ### Synthetic provider
 
@@ -57,7 +57,7 @@ Providers are kept intentionally simple and stateless with respect to pressure: 
 
 ### Trace provider
 
-`TraceProvider` replays a recorded `PressureTrace` frame-by-frame. Registering it on a fresh runtime and calling `refresh()` once per frame reproduces the original pressure transitions deterministically, which is how `trace_replay.cpp` demonstrates deterministic replay. See TESTING.md.
+`TraceProvider` replays a recorded `PressureTrace` frame-by-frame. Registering it on a fresh runtime and calling `refresh()` once per frame reproduces the original pressure transitions deterministically, which is how `trace_replay.cpp` demonstrates deterministic replay. The replay is as healthy as the worst provider recorded in a frame. After the last frame it reports `Unavailable`, so the last state is kept, marked stale. See TESTING.md.
 
 ## Extension seams
 
@@ -75,7 +75,6 @@ The following are **extension seams only** in this tree: they are not implemente
 - Linux/other-OS host memory provider (Windows host provider is the only host provider).
 - AMD HIP accelerator provider.
 - Intel Level Zero accelerator provider.
-- Any other OS filesystem backend (storage reports `Unavailable` off Windows).
 
 The core library builds and runs without any of these; the platform-specific providers degrade to `Unavailable` on a host that does not expose the underlying API.
 
@@ -84,6 +83,6 @@ The core library builds and runs without any of these; the platform-specific pro
 - A provider emits observations; it never decides a level, score, or response.
 - A provider stamps `confidence`, `provenance`, and `validity` on each observation so the runtime can reason about evidence quality.
 - A provider may return a non-`Healthy` status; the runtime reacts (stale/failed/partial) without trusting the provider's data blindly.
-- Provider registration is additive; two providers with the same `name()` collide under the same registration key.
+- Provider registration is additive; a provider replaces an earlier one with the same `name()`.
 
 See also: ARCHITECTURE.md (provider/runtime separation), DOMAINS.md (observation vs state), WINDOWS.md, CUDA.md.

@@ -30,14 +30,12 @@ int main() {
         const std::uint64_t t0 = now_ns();
         for (int i = 0; i < N; ++i) {
             PressureLevel lv = evaluate_level(0.5 + 0.5 * (i % 100) / 100.0, PressureLevel::High, t);
-            sum += static_cast<std::uint64_t>(lv);
+            const PressureScore sc = score_domain(0.5 + 0.5 * (i % 100) / 100.0, true, 0.2, 0.1, 0.5, 0,
+                                                  Confidence::High, Validity::Valid, w);
+            sum += static_cast<std::uint64_t>(lv) + static_cast<std::uint64_t>(sc.value * 10);
         }
-        std::uint64_t t1 = now_ns();
-        PressureScore sc = score_domain(0.8, true, 0.2, 0.1, 0.5, 0, Confidence::High, Validity::Valid, w);
-        sum += static_cast<std::uint64_t>(sc.value * 10);
         const std::uint64_t tend = now_ns();
         std::printf("threshold+score eval: %8.2f ns/op (sum=%llu)\n", per_op_ns(tend - t0, N), (unsigned long long)sum);
-        (void)t1;
     }
 
     for (const int ndom : scales) {

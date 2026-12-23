@@ -8,12 +8,12 @@ The provider loads two libraries at construction time (never at link time):
 
 | Library | Role | Windows | Linux |
 |---------|------|---------|-------|
-| Runtime API | authoritative memory totals | `cudart64_13.dll`, `cudart64_12.dll`, `cudart64_11.dll` (or a toolkit install) | `libcudart.so.12` then `libcudart.so` |
+| Runtime API | authoritative memory totals | `cudart64_13.dll`, `cudart64_12.dll`, `cudart64_11.dll` (or a toolkit install) | `libcudart.so.13`, `libcudart.so.12`, then `libcudart.so` |
 | Driver API | device identity | `nvcuda.dll` | `libcuda.so.1` |
 
-On Windows the runtime DLL is searched by name first, then by scanning the NVIDIA CUDA toolkit installation directory (`C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA`) and preferring the highest-version `cudart64_<n>.dll` found. On Linux, `libcudart.so.12` is tried before `libcudart.so`. Symbols are resolved with `GetProcAddress` (Windows) or `dlsym` (Linux).
+On Windows the runtime DLL is searched by name first, then by scanning the NVIDIA CUDA toolkit installation directory (`C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA`) and preferring the highest-version `cudart64_<n>.dll` found. Versions are compared as numbers. On Linux, `libcudart.so.13` and `libcudart.so.12` are tried before `libcudart.so`. Symbols are resolved with `GetProcAddress` (Windows) or `dlsym` (Linux).
 
-There is `no compile-time dependency` on CUDA headers or libraries. If neither library loads, the provider reports `Unavailable` (`supported() == false`) and the runtime treats it accordingly.
+There is `no compile-time dependency` on CUDA headers or libraries. If neither library loads, the provider reports `Unavailable` (`supported() == false`) and the runtime treats it accordingly. In a build with `MEMORY_PRESSURE_ENABLE_CUDA=OFF` it does not look for them.
 
 ### Runtime API functions (memory + allocation)
 
@@ -31,7 +31,7 @@ The provider uses the `runtime` API (`cudaMemGetInfo`), `not` the driver API (`c
 
 On Windows Display Driver Model (WDDM) systems, a driver-level query like `cuMemGetInfo` can be `capped` to the current virtual (primary/child) context's view rather than the whole device. The runtime's `cudaMemGetInfo` returns the full device total, so the provider prefers it and stamps the observation with `CudaRuntimeApi` provenance (the CUDA runtime API is part of the driver stack on NVIDIA).
 
-In `sample()`, for each device the provider calls `cudaSetDevice(i)` then `cudaMemGetInfo(&freeMem, &totalMem)`. On success it records: total = `totalMem`, committed = `totalMem - freeMem`, resident = committed, available = `freeMem`, confidence = `High`, provenance = `CudaRuntimeApi`, validity = `Valid`. On failure it keeps the identity but sets confidence = `Unknown`, validity = `Failed`, and marks the provider `Partial`.
+In `sample()`, for each device the provider calls `cudaSetDevice(i)` then `cudaMemGetInfo(&freeMem, &totalMem)`. On success it records: total = `totalMem`, committed = `totalMem - freeMem`, resident = committed, available = `freeMem`, confidence = `High`, provenance = `CudaRuntimeApi`, validity = `Valid`. On failure it keeps the identity but sets confidence = `Unknown`, validity = `Failed`, and marks the provider `Partial`; the runtime then keeps the last state of the device, marked stale.
 
 ## Device identity and UUID
 
@@ -70,6 +70,6 @@ The probe path is not used by `refresh()`; it is an explicit, opt-in diagnostic.
 
 ## Compute capability note
 
-The provider targets NVIDIA CUDA 12.x runtime binaries (it loads `cudart64_12`/`cudart64_13` and `libcudart.so.12`). The validated hardware is a single NVIDIA device with compute capability 12.0 (Blackwell, the RTX 5090); broader multi-GPU or non-12.0-capability CUDA configurations are not validated in this tree (see LIMITATIONS.md).
+The provider targets NVIDIA CUDA 12.x runtime binaries (it loads `cudart64_12`/`cudart64_13` and `libcudart.so.12`/`libcudart.so.13`). The validated hardware is a single NVIDIA device with compute capability 12.0 (Blackwell, the RTX 5090); broader multi-GPU or non-12.0-capability CUDA configurations are not validated in this tree (see LIMITATIONS.md).
 
 See also: PROVIDERS.md (provider interface), DOMAINS.md (domain model), WINDOWS.md (host provider), LIMITATIONS.md (validation scope).

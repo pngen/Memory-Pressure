@@ -78,7 +78,12 @@ Provider status is folded into the snapshot:
 | `Failed`         | sets `partial_data`, emits `ProviderFailed`, adds a warning |
 | `Unavailable`    | sets `partial_data`, emits `ProviderFailed` |
 
-A provider that throws is treated as `Failed`.
+The events come when the status changes, not on every refresh. A provider that
+throws is treated as `Failed`.
+
+An observation with the validity `Failed` or `Unavailable` holds no measurement.
+The domain keeps its last state, marked stale; one that was never read is
+`Unknown`.
 
 ### 2. Interpretation
 
@@ -93,7 +98,7 @@ Interpretation applies, in order:
    *governed*; otherwise it is *ungoverned* and the provider's raw
    `total_capacity`/`usable_capacity` is used.
 2. **Utilization** — `committed / usable_capacity`. When `usable_capacity` is
-   zero, utilization is `0.0`.
+   zero, utilization is `1.0` if anything is committed, else `0.0`.
 3. **Trend** — the committed amount is fed to the domain's `TrendEstimator`,
    which produces a bounded `TrendEstimate` (direction, rate in bytes/sec,
    confidence).
@@ -102,8 +107,8 @@ Interpretation applies, in order:
    it into a sticky, debounced resolved level.
 5. **Score** — `score_domain(...)` produces a `PressureScore` from the
    normalized components and configured weights.
-6. **Response** — `initial_actions(level)` yields the base `ResponseAction`
-   list for the resolved level.
+6. **Response** — the policy's `ResponseRule` for the resolved level yields the
+   `ResponseAction` list, or `initial_actions(level)` where it has none.
 
 The `DomainState` also records hysteresis hold state, level-entry time, the
 peak severity in the current episode, the provenance/confidence/validity
@@ -160,8 +165,8 @@ domain id and recomputed from the latest observation plus retained
 hysteresis/trend state.
 
 Provider registration is additive and idempotent by provider name
-(`register_provider`). Providers are registered under a synthetic id derived
-from `"provider::" + name()` using FNV-1a.
+(`register_provider`): a provider replaces an earlier one with the same
+`name()`. Providers are polled in the order of their names.
 
 Subclasses shipped in-tree:
 
@@ -169,7 +174,7 @@ Subclasses shipped in-tree:
 |----------|-------|--------|
 | Windows host memory | `WindowsHostProvider` (`"windows"`) | `windows.cpp` |
 | NVIDIA CUDA device memory | `CudaDeviceProvider` (`"cuda.driver"`) | `cuda.cpp` |
-| Filesystem / persistent capacity | `StorageProvider` (`"storage"`) | `storage.cpp` |
+| Filesystem / persistent capacity | `StorageProvider` (`"storage:<path>"`) | `storage.cpp` |
 | Deterministic synthetic | `SyntheticProvider` (`"synthetic"`) | `synthetic.cpp` |
 | Recorded trace replay | `TraceProvider` (`"trace"`) | `trace.cpp` |
 
@@ -227,8 +232,8 @@ TESTING.md).
 | Guard | Protects |
 |-------|----------|
 | `refresh_mutex_` | serializes `refresh()`; also serializes hysteresis re-creation in `set_policy` |
-| `current_mutex_` | `current_snapshot_`, `history_` |
+| `current_mutex_` | `current_snapshot_`, `history_`, its limit |
 | `config_mutex_` | `budgets_` |
-| `registry_mutex_` | `providers_`, `subscriptions_`, provider-health map |
+| `registry_mutex_` | `providers_`, `subscriptions_` |
 | `stats_mutex_` | `stats_` counters |
 | `Subscription::mutex_` | the subscription's own queue and callback |

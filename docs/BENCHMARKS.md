@@ -6,7 +6,7 @@ This document describes **how** Memory Pressure is benchmarked and what the numb
 
 The primary end-to-end quantity is the cost of one `PressureRuntime::refresh(now_ms)` over a full synthetic domain set. This is the observation + interpretation + response + publication cycle. It is the number most consumers care about, because it is the cost of turning a poll into an updated pressure picture.
 
-The in-tree benchmark is the CLI `benchmark` command:
+The benchmark program `memory_pressure_benchmark` (built with `MEMORY_PRESSURE_BUILD_BENCHMARKS`) times threshold evaluation, `refresh()` with 1 to 1000 domains, queries, serialization and event dispatch. The CLI has a shorter one:
 
 ```text
 memory-pressure benchmark
@@ -14,7 +14,7 @@ memory-pressure benchmark
 
 It builds a runtime with 64 synthetic `ACCELERATOR_MEMORY` domains (8 GiB each, staggered phase so they are not synchronized), registers a `SyntheticProvider`, performs warm-up refreshes, then runs 200 timed refreshes and reports the average microseconds per snapshot (`refresh (64 domains): <N> us/snapshot`). The synthetic provider is used so the measurement is deterministic and does not depend on a vendor library being present.
 
-A second, related measurement is available through the CLI `selftest` command, which verifies the default policy validates and that a synthetic gradual-growth scenario actually produces a generation change over 20 refreshes. That is a correctness check, not a benchmark.
+A second, related measurement is available through the CLI `selftest` command, which verifies that the default policy validates, that synthetic growth past a budget ends in `EXHAUSTED` with new work rejected, and that a snapshot reads back as it was written. That is a correctness check, not a benchmark.
 
 ## Separating the stages
 
@@ -24,7 +24,7 @@ Reporting a single end-to-end number hides where time goes. When characterizing 
 |-------|--------------|---------|
 | Observation | `Provider::sample(now_ms)` alone | call a single provider's `sample()` in a tight loop (synthetic, windows, cuda, storage, trace). |
 | Interpretation / policy | threshold + hysteresis + scoring + aggregation on a fixed observation | call the pure functions (`evaluate_level`, `HysteresisState::update`, `score_domain`, `TrendEstimator::estimate`) directly. |
-| End-to-end | one `refresh()` cycle | the CLI `benchmark` command. |
+| End-to-end | one `refresh()` cycle | `memory_pressure_benchmark`, or the CLI `benchmark` command. |
 
 The pure interpretation stage is independent of I/O and can be benchmarked deterministically with no providers. The observation stage is dominated by the native API latency of the specific provider; on a real system that is what dominates a `refresh()`.
 
@@ -32,7 +32,6 @@ The pure interpretation stage is independent of I/O and can be benchmarked deter
 
 - It does **not** measure a vendor API's throughput or the cost of a real device query in a benchmark that is reproducible everywhere.
 - The CLI benchmark uses a synthetic provider, so it isolates the runtime but says nothing about a real Windows/CUDA observation cost.
-- There is **no separate `benchmarks/` build tree** in this checkout (no `benchmarks/CMakeLists.txt`). The `MEMORY_PRESSURE_BUILD_BENCHMARKS` CMake option and its `add_subdirectory(benchmarks)` are present in the top-level `CMakeLists.txt`, but the directory is not shipped, so the option should be left `OFF`. The CLI `benchmark` command is the only in-tree benchmark.
 
 ## Methodology guidance
 

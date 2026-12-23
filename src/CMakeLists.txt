@@ -22,7 +22,15 @@ target_include_directories(memory_pressure
 
 target_compile_features(memory_pressure PUBLIC cxx_std_20)
 
-if(MSVC)
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+target_link_libraries(memory_pressure PUBLIC Threads::Threads)
+
+if(NOT MEMORY_PRESSURE_ENABLE_CUDA)
+  target_compile_definitions(memory_pressure PRIVATE MEMORY_PRESSURE_DISABLE_CUDA)
+endif()
+
+if(WIN32)
   # PUBLIC so the dependency is exported to downstream consumers of the
   # static library via the installed package config.
   target_link_libraries(memory_pressure PUBLIC psapi)

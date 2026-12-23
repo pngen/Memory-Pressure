@@ -10,6 +10,7 @@ Any JSON that reaches the runtime is parsed through the strict `json_parse` boun
 - **Oversized input** is rejected by `JsonParseLimits`: nesting depth capped at 128, total input bytes capped at 4 MiB, and a single string capped at 1 MiB. These bounds stop adversarial input from causing unbounded allocation during parsing.
 - **Non-finite numbers** are rejected (`reject_non_finite = true`); `NaN`/`Infinity` literals fail in the parser and via `std::isfinite` checks. A non-finite value is never silently accepted.
 - **String hygiene.** Control characters below `0x20` are rejected, and `\uXXXX` escapes are validated (including surrogate-pair handling: an unpaired low surrogate fails).
+- **Values out of place.** A field of the wrong type, an unknown name of a level or action, a number that does not fit its field, and an object with the same member twice are refused, not replaced by a default.
 - **Domain id forgery.** `PressureDomainId::from_hex` requires exactly 32 hex characters, and `snapshot_from_json` rejects a snapshot that repeats a domain id.
 
 ### Bounded allocation
@@ -18,7 +19,7 @@ Every structure that could grow without a bound is bounded, so no input or event
 
 - JSON parse depth/bytes/string length are capped (`JsonParseLimits`).
 - Snapshot history is bounded (`set_history_limit`, default 64).
-- Subscription queues are bounded (default 256 in the runtime); overflow is counted (`dropped()`/`rejected()`), never unbounded.
+- Subscription queues are bounded (`max_queued_events` of the policy); overflow is counted (`dropped()`/`rejected()`), never unbounded.
 - Trend windows are bounded (`window_samples`, `max_window_age_ms`).
 - Snapshot event summaries are bounded.
 - Relief requests are bounded by `max_relief_bytes`.
@@ -28,7 +29,7 @@ Every structure that could grow without a bound is bounded, so no input or event
 Configuration that could encode an impossible or hazardous policy is rejected before use:
 
 - `validate_budget` rejects a soft capacity above the hard capacity, reserves that exceed capacity, and targets that exceed capacity.
-- `validate_policy` rejects non-finite or out-of-range thresholds, non-ascending threshold ordering, negative weights, and a non-positive `max_queued_events` / `min_dwell_observations`.
+- `validate_policy` rejects non-finite or out-of-range thresholds, non-ascending threshold ordering, negative or non-finite weights, a dwell that the debounce window cannot reach, and a non-positive `max_queued_events` / `min_dwell_observations`.
 - A zero `hard_capacity` means ungoverned, not unlimited-and-governed; the validator still checks the rest.
 
 ## Provenance / confidence integrity
@@ -48,7 +49,7 @@ The concurrency model is designed so a query never races with a write, and a cal
 - The current snapshot is an immutable `std::shared_ptr<const Snapshot>` swapped atomically by the single-writer `refresh()`; a reader holds its own reference and sees a consistent view.
 - Policy is an immutable `shared_ptr<const PressurePolicy>`; `set_policy` validates then swaps, so an invalid policy is never published and readers see only whole policies.
 - `refresh()` is serialized by `refresh_mutex_`; budgets are guarded by `config_mutex_`; provider/registry access by `registry_mutex_`; stats by `stats_mutex_`.
-- **No callback under lock.** `Subscription::push` enqueues under the subscription mutex, then unlocks before invoking the callback. A callback may therefore call back into the runtime (`admit`, `backpressure`, `set_policy`) without risking deadlock or lock-order inversion.
+- **No callback under lock.** `Subscription::push` enqueues under the subscription mutex, then unlocks before invoking the callback. A callback may therefore call back into the runtime (`admit`, `backpressure`, `set_policy`) without risking deadlock or lock-order inversion. An exception from a callback is caught and counted; it does not leave `refresh()`.
 
 The `concurrency_*` tests (parallel readers during refresh, policy replacement during refresh, subscription storm during transitions) and the `adversarial_subscription_churn_and_shutdown` / `failure_queue_saturation_accounted` tests guard these properties.
 

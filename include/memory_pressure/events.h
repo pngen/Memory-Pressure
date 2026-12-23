@@ -1,5 +1,7 @@
 #pragma once
 // Bounded pressure event model and subscriptions.
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -47,6 +49,7 @@ struct PressureEvent {
     std::optional<PressureDomainId> domain;
     std::string detail;
     std::uint32_t severity_rank = 0;
+    std::optional<DomainType> domain_type;   // type of `domain`, when there is one
 };
 struct SubscriptionFilter {
     std::vector<PressureDomainId> domains;
@@ -63,10 +66,19 @@ public:
     ~Subscription();
     Subscription(const Subscription&) = delete;
     Subscription& operator=(const Subscription&) = delete;
-    bool push(const PressureEvent& e);
+    // Queues the event and hands it to the callback, if there is one.  An event
+    // the callback was given is delivered even when the queue has no room for
+    // it.  An exception from the callback is caught and counted.  `lost`
+    // (optional) receives the number of events the queue bound cost.
+    bool push(const PressureEvent& e, std::uint64_t* lost = nullptr);
     bool try_pop(PressureEvent& out);
     std::size_t pending() const;
+    // Changes the queue bound.  Oldest events beyond it are dropped.
+    void set_max_queue(std::size_t max_queue);
     void set_callback(std::function<void(const PressureEvent&)> cb);
+    // No callback starts after this, and one that is running on another thread
+    // has ended when it returns.  (Called from inside a callback it does not
+    // wait.)
     void close();
     bool closed() const;
     void clear();
@@ -75,6 +87,7 @@ public:
     std::uint64_t dropped() const noexcept { return dropped_; }
     std::uint64_t rejected() const noexcept { return rejected_; }
     std::uint64_t delivered() const noexcept { return delivered_; }
+    std::uint64_t callback_failures() const noexcept { return callback_failures_; }
 private:
     SubscriptionFilter filter_;
     std::size_t max_queue_;
@@ -83,9 +96,12 @@ private:
     std::deque<PressureEvent> queue_;
     std::function<void(const PressureEvent&)> callback_;
     bool closed_ = false;
-    std::uint64_t delivered_ = 0;
-    std::uint64_t dropped_ = 0;
-    std::uint64_t rejected_ = 0;
+    int callbacks_running_ = 0;
+    std::condition_variable callbacks_done_;
+    std::atomic<std::uint64_t> delivered_{0};
+    std::atomic<std::uint64_t> dropped_{0};
+    std::atomic<std::uint64_t> rejected_{0};
+    std::atomic<std::uint64_t> callback_failures_{0};
 };
 struct SubscriptionStats {
     std::size_t active = 0;

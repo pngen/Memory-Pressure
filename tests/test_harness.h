@@ -1,5 +1,7 @@
 #pragma once
+#include <algorithm>
 #include <cstdio>
+#include <exception>
 #include <functional>
 #include <string>
 #include <vector>
@@ -24,11 +26,24 @@ inline void expect(bool cond, const char* expr, const char* file, int line) {
     }
 }
 
-inline int run_all() {
+// Runs the named cases, or all of them when no name is given.
+inline int run_all(const std::vector<std::string>& names = {}) {
+    for (const auto& n : names) {
+        if (std::none_of(registry().begin(), registry().end(), [&](const TestCase& t) { return t.name == n; })) {
+            ++failures();
+            std::printf("  FAIL: no test case is named %s\n", n.c_str());
+        }
+    }
     for (auto& t : registry()) {
+        if (!names.empty() && std::find(names.begin(), names.end(), t.name) == names.end()) continue;
         const int before = failures();
         std::printf("[ RUN ] %s\n", t.name.c_str());
-        t.fn();
+        try {
+            t.fn();
+        } catch (const std::exception& e) {
+            ++failures();
+            std::printf("  FAIL: threw %s\n", e.what());
+        }
         std::printf(failures() == before ? "[ PASS ] %s\n" : "[ FAIL ] %s\n", t.name.c_str());
     }
     std::printf("\n%d checks, %d failures\n", checks(), failures());

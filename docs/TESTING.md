@@ -10,10 +10,10 @@ Memory Pressure has a self-contained test suite in `tests/`, built as `memory_pr
 struct TestCase { std::string name; std::function<void()> fn; };
 #define TEST(name) ...      // registers a TestCase
 #define EXPECT(cond) ...    // records a check; tracks check/failure counts
-int run_all();              // runs every registered case; returns 0 on zero failures
+int run_all(names);         // runs the named cases, or all; returns 0 on zero failures
 ```
 
-`run_all()` prints `[ RUN ]`, then `[ PASS ]` or `[ FAIL ]`, and finally a summary of checks and failures. The exit code is non-zero when any check failed. `tests/main.cpp` invokes `run_all()`.
+`run_all()` prints `[ RUN ]`, then `[ PASS ]` or `[ FAIL ]`, and finally a summary of checks and failures. The exit code is non-zero when any check failed. `tests/main.cpp` passes the command line on, so `memory_pressure_tests <name>` runs one case. An exception that leaves a case is a failure of that case.
 
 ### No timeout wrappers
 
@@ -57,19 +57,28 @@ Thread-safety under real concurrency: `parallel_readers_during_refresh` (a write
 
 Failure-path behavior: `provider_recovers`, `malformed_observation_handled`, `queue_saturation_accounted`, and `stale_telemetry_not_trusted_forever`.
 
+### `test_resilience.cpp`
+
+Evidence and lifetime: failed readings, exceptions of any type, provider events on a change only, budgets, reserves and policy changes, response rules, admission at every level, filters, queue bounds, callbacks that throw or are closed while they run, clocks that go back, trace end, exact 64-bit integers, strict readers, and storage paths outside the ANSI code page.
+
+### `test_cli.cpp` (program `memory_pressure_cli_tests`)
+
+Runs the built `memory-pressure` program: exit codes, wrong options and values, unknown domains, `budget`, JSON output, and every scenario of `simulate`.
+
 ## Deterministic replay
 
 `TraceProvider` (in `trace.cpp`) replays a `PressureTrace` frame-by-frame; `trace_replay_is_deterministic` and `trace_json_roundtrip_preserves_frames` confirm that a serialized trace replays to the same pressure transitions. Along with `property_identical_seed_identical_sequence`, this is how the model's determinism is guarded: the same input always produces the same output. See DESIGN.md and HYSTERESIS.md.
 
 ## Running the suite
 
-Build with tests enabled (the default) and run the target, or use CTest:
+Build with tests enabled (the default) and run the targets, or use CTest:
 
 ```text
 cmake -S . -B build -DMEMORY_PRESSURE_BUILD_TESTS=ON
-cmake --build build --config Release --target memory_pressure_tests
+cmake --build build --config Release
 build/tests/memory_pressure_tests        # direct run
-ctest --test-dir build -C Release -R memory_pressure_tests
+build/tests/memory_pressure_tests <name>  # one case
+ctest --test-dir build -C Release
 ```
 
 See also: BENCHMARKS.md (methodology), ARCHITECTURE.md (thread-safety the concurrency tests guard).

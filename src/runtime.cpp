@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <stdexcept>
 #include <unordered_set>
 
 namespace memory_pressure {
@@ -18,11 +17,6 @@ double utilization_for(std::uint64_t committed, std::uint64_t usable) noexcept {
     // nothing committed either there is no evidence of pressure.)
     if (usable == 0) return committed > 0 ? 1.0 : 0.0;
     return static_cast<double>(committed) / static_cast<double>(usable);
-}
-
-std::uint64_t saturating_add(std::uint64_t a, std::uint64_t b) noexcept {
-    const std::uint64_t limit = ~std::uint64_t{0};
-    return b > limit - a ? limit : a + b;
 }
 
 bool is_accelerator(DomainType t) noexcept { return t == DomainType::AcceleratorMemory; }
@@ -40,13 +34,34 @@ TierRole role_for(DomainType t) noexcept {
     return TierRole::Custom;
 }
 
-std::uint64_t relief_bytes_for(PressureLevel level, const Budget& b) {
-    switch (level) {
-        case PressureLevel::High:      return b.reclaim_target ? b.reclaim_target : (b.hard_capacity ? b.hard_capacity / 8 : 0);
-        case PressureLevel::Critical:  return b.reclaim_target ? saturating_add(b.reclaim_target, b.demotion_target) : (b.hard_capacity ? b.hard_capacity / 4 : 0);
-        case PressureLevel::Exhausted: return b.demotion_target ? b.demotion_target : (b.hard_capacity ? b.hard_capacity / 2 : 0);
-        default: return 0;
+// What one relief request asks for: the budget's own target, or a share of the
+// capacity that grows with the level.  Nobody can give back more than is there.
+std::uint64_t relief_bytes_for(ReliefRequest::Kind kind, const DomainState& d) noexcept {
+    const std::uint64_t target = kind == ReliefRequest::Kind::Reclaim ? d.budget.reclaim_target : d.budget.demotion_target;
+    std::uint64_t bytes = target;
+    if (bytes == 0) {
+        switch (d.level) {
+            case PressureLevel::High:      bytes = d.total_capacity / 8; break;
+            case PressureLevel::Critical:  bytes = d.total_capacity / 4; break;
+            case PressureLevel::Exhausted: bytes = d.total_capacity / 2; break;
+            default: break;
+        }
     }
+    return std::min(bytes, d.committed);
+}
+
+// The largest request admit() lets through.
+std::uint64_t admissible_bytes(const DomainState& d) noexcept {
+    switch (d.level) {
+        case PressureLevel::Normal:   return d.available;
+        case PressureLevel::Elevated: return d.available / 2;
+        case PressureLevel::High:     return d.available / 4;
+        default:                      return 0;
+    }
+}
+
+std::uint32_t severity_of(const DomainState& d) noexcept {
+    return static_cast<std::uint32_t>(std::max(0, severity_rank(d.level)));
 }
 
 std::string build_explanation(const DomainState& d) {
@@ -60,20 +75,6 @@ std::string build_explanation(const DomainState& d) {
     s += " score=" + std::to_string(d.score);
     s += " trend=" + std::string(to_string(d.trend));
     return s;
-}
-
-PressureEvent make_pressure_event(std::uint64_t& next_id, PressureEventType type, std::uint64_t generation,
-                                  std::uint64_t now_ms, const std::optional<PressureDomainId>& domain,
-                                  std::string detail, std::uint32_t sev) {
-    PressureEvent e;
-    e.id = ++next_id;
-    e.type = type;
-    e.generation = generation;
-    e.timestamp_ms = now_ms;
-    e.domain = domain;
-    e.detail = std::move(detail);
-    e.severity_rank = sev;
-    return e;
 }
 
 std::vector<ResponseAction> initial_actions(PressureLevel level) {
@@ -90,6 +91,12 @@ std::vector<ResponseAction> initial_actions(PressureLevel level) {
     return {ResponseAction::None};
 }
 
+// The policy's rule for the level; without one, the built-in actions.
+std::vector<ResponseAction> actions_for(PressureLevel level, const PressurePolicy& policy) {
+    for (const auto& rule : policy.response_rules) if (rule.level == level) return rule.actions;
+    return initial_actions(level);
+}
+
 } // anonymous namespace
 
 PressureRuntime::PressureRuntime() {
@@ -98,8 +105,13 @@ PressureRuntime::PressureRuntime() {
 }
 
 PressureRuntime::~PressureRuntime() {
-    std::lock_guard<std::mutex> lk(registry_mutex_);
-    for (auto& s : subscriptions_) if (s) s->close();
+    std::vector<std::shared_ptr<Subscription>> subs;
+    {
+        std::lock_guard<std::mutex> lk(registry_mutex_);
+        subs.swap(subscriptions_);
+    }
+    // close() waits for a running callback, which may need the registry itself.
+    for (auto& s : subs) if (s) s->close();
 }
 
 std::shared_ptr<const PressurePolicy> PressureRuntime::current_policy() const {
@@ -118,6 +130,10 @@ std::optional<std::string> PressureRuntime::set_policy(PressurePolicy p) {
         // The debounce configuration changes; what each domain has resolved to
         // does not.  Replacing the policy must not read as a recovery.
         for (auto& kv : domain_states_) kv.second.hysteresis.reconfigure(next->hysteresis);
+        const auto max_queue = static_cast<std::size_t>(std::min<std::uint64_t>(next->max_queued_events, ~std::size_t{0}));
+        // Under the registry lock, so that a new subscription gets either bound whole.
+        std::lock_guard<std::mutex> gl(registry_mutex_);
+        for (auto& s : subscriptions_) if (s) s->set_max_queue(max_queue);
         std::lock_guard<std::mutex> pl(policy_mutex_);
         policy_ = std::move(next);
     }
@@ -130,8 +146,9 @@ std::optional<std::string> PressureRuntime::set_policy(PressurePolicy p) {
 
 void PressureRuntime::register_provider(std::shared_ptr<Provider> p) {
     if (!p) return;
+    std::string name = p->name();
     std::lock_guard<std::mutex> lk(registry_mutex_);
-    providers_[PressureDomainId{0x70726F76ULL, PressureDomainId::fnv1a("provider::" + p->name())}] = std::move(p);
+    providers_[std::move(name)] = std::move(p);
 }
 
 std::optional<std::string> PressureRuntime::set_budget(const PressureDomainId& id, const Budget& b) {
@@ -149,8 +166,9 @@ void PressureRuntime::clear_budget(const PressureDomainId& id) {
 
 std::shared_ptr<Subscription> PressureRuntime::subscribe(
     SubscriptionFilter filter, std::function<void(const PressureEvent&)> cb) {
-    auto s = std::make_shared<Subscription>(std::move(filter), 256, EventOverflowPolicy::DropOldest, std::move(cb));
     std::lock_guard<std::mutex> lk(registry_mutex_);
+    const auto max_queue = static_cast<std::size_t>(std::min<std::uint64_t>(current_policy()->max_queued_events, ~std::size_t{0}));
+    auto s = std::make_shared<Subscription>(std::move(filter), max_queue, EventOverflowPolicy::DropOldest, std::move(cb));
     subscriptions_.push_back(s);
     return s;
 }
@@ -174,10 +192,22 @@ std::shared_ptr<const Snapshot> PressureRuntime::snapshot_by_id(std::uint64_t id
     return nullptr;
 }
 
+void PressureRuntime::set_history_limit(std::size_t n) {
+    std::lock_guard<std::mutex> lk(current_mutex_);
+    history_limit_ = n;
+    while (history_.size() > history_limit_) history_.pop_front();
+}
+
+RuntimeStats PressureRuntime::stats() const {
+    std::lock_guard<std::mutex> lk(stats_mutex_);
+    return stats_;
+}
+
 // ---------------------------------------------------------------- refresh ---
 std::shared_ptr<const Snapshot> PressureRuntime::refresh(std::uint64_t now_ms) {
     std::unique_lock<std::mutex> rl(refresh_mutex_);
-    auto pol = current_policy();
+    const auto pol = current_policy();
+    const auto prev_snap = current_snapshot();   // never null
 
     const auto start_clock = std::chrono::steady_clock::now();
 
@@ -193,11 +223,26 @@ std::shared_ptr<const Snapshot> PressureRuntime::refresh(std::uint64_t now_ms) {
     new_snap->policy_version = pol->version;
     new_snap->policy_name = pol->name;
 
-    std::map<std::string, ProviderStatus> health = provider_health_;
+    std::unordered_map<PressureDomainId, const DomainState*, PressureDomainIdHash> before;
+    for (const auto& pd : prev_snap->domains) before.emplace(pd.id, &pd);
+
+    std::map<std::string, ProviderStatus> health;
+    std::map<std::string, std::string> provider_errors;
 
     struct ProvObs { std::string name; std::vector<DomainObservation> obs; };
     std::vector<ProvObs> all;
     std::vector<PressureEvent> pending_events;
+    // The generation is known only at the end; every event gets it then.
+    auto emit = [&](PressureEventType type, std::string detail, const DomainState* domain = nullptr, std::uint32_t severity = 0) {
+        PressureEvent e;
+        e.id = ++event_id_;
+        e.type = type;
+        e.timestamp_ms = now_ms;
+        if (domain) { e.domain = domain->id; e.domain_type = domain->type; }
+        e.detail = std::move(detail);
+        e.severity_rank = severity;
+        pending_events.push_back(std::move(e));
+    };
 
     std::vector<std::shared_ptr<Provider>> provs;
     {
@@ -206,39 +251,41 @@ std::shared_ptr<const Snapshot> PressureRuntime::refresh(std::uint64_t now_ms) {
     }
 
     for (auto& prov : provs) {
+        const std::string name = prov->name();
+        ProviderSample sample;
+        auto threw = [&](const std::string& what) {
+            sample = ProviderSample{};
+            sample.status = ProviderStatus::Failed;
+            sample.error = "threw: " + what;
+        };
         try {
-            ProviderSample sample = prov->sample(now_ms);
-            const ProviderStatus ps = sample.status;
-            if (ps == ProviderStatus::Failed) {
-                { std::lock_guard<std::mutex> sl(stats_mutex_); ++stats_.provider_failures; }
-                pending_events.push_back(make_pressure_event(event_id_, PressureEventType::ProviderFailed,
-                    0, now_ms, std::nullopt, prov->name() + " failed: " + sample.error, 0));
-                new_snap->warnings.push_back(prov->name() + " failed: " + sample.error);
-                new_snap->partial_data = true;
-            } else if (ps == ProviderStatus::Stale) {
-                pending_events.push_back(make_pressure_event(event_id_, PressureEventType::ProviderStale,
-                    0, now_ms, std::nullopt, prov->name() + " is stale", 0));
-                new_snap->stale_data = true;
-                new_snap->warnings.push_back(prov->name() + " stale");
-            } else if (ps == ProviderStatus::Unavailable) {
-                pending_events.push_back(make_pressure_event(event_id_, PressureEventType::ProviderFailed,
-                    0, now_ms, std::nullopt, prov->name() + " unavailable", 0));
-                new_snap->partial_data = true;
-            } else if (ps == ProviderStatus::Partial) {
-                new_snap->partial_data = true;
-            }
-            health[prov->name()] = ps;
-            all.push_back(ProvObs{prov->name(), std::move(sample.observations)});
+            sample = prov->sample(now_ms);
         } catch (const std::exception& e) {
-            health[prov->name()] = ProviderStatus::Failed;
+            threw(e.what());
+        } catch (...) {
+            threw("not a std::exception");
+        }
+        if (sample.status == ProviderStatus::Failed) {
             { std::lock_guard<std::mutex> sl(stats_mutex_); ++stats_.provider_failures; }
-            new_snap->warnings.push_back(prov->name() + " threw: " + e.what());
+            new_snap->warnings.push_back(name + " failed: " + sample.error);
+            new_snap->partial_data = true;
+        } else if (sample.status == ProviderStatus::Stale) {
+            new_snap->warnings.push_back(name + " stale");
+            new_snap->stale_data = true;
+        } else if (sample.status == ProviderStatus::Partial) {
+            if (!sample.error.empty()) new_snap->warnings.push_back(name + " partial: " + sample.error);
+            new_snap->partial_data = true;
+        } else if (sample.status == ProviderStatus::Unavailable) {
             new_snap->partial_data = true;
         }
+        health[name] = sample.status;
+        provider_errors[name] = std::move(sample.error);
+        all.push_back(ProvObs{name, std::move(sample.observations)});
     }
 
     std::vector<DomainState> domains;
     std::unordered_set<PressureDomainId, PressureDomainIdHash> observed_ids;
+    std::unordered_set<PressureDomainId, PressureDomainIdHash> unread_ids;   // reported, but without a reading
     std::uint64_t obs_count = 0;
     std::uint64_t stale_count = 0;
 
@@ -257,7 +304,11 @@ std::shared_ptr<const Snapshot> PressureRuntime::refresh(std::uint64_t now_ms) {
             // whatever the provider says about it.  (An unstamped observation
             // has no age to judge.)
             if (obs.observed_at_ms != 0 && obs.observed_at_ms < now_ms) {
-                const auto fit = pol->freshness.per_provider_max_age_us.find(po.name);
+                // Providers of one kind ("storage:<path>") can share a bound.
+                auto fit = pol->freshness.per_provider_max_age_us.find(po.name);
+                if (fit == pol->freshness.per_provider_max_age_us.end()) {
+                    fit = pol->freshness.per_provider_max_age_us.find(po.name.substr(0, po.name.find(':')));
+                }
                 const std::uint64_t max_age_us = fit != pol->freshness.per_provider_max_age_us.end()
                     ? fit->second : pol->freshness.default_max_age_us;
                 if (now_ms - obs.observed_at_ms > max_age_us / 1000ULL &&
@@ -272,44 +323,73 @@ std::shared_ptr<const Snapshot> PressureRuntime::refresh(std::uint64_t now_ms) {
                 if (!provider_marked_stale && hs != health.end() &&
                     (hs->second == ProviderStatus::Healthy || hs->second == ProviderStatus::Partial)) {
                     hs->second = ProviderStatus::Stale;
-                    pending_events.push_back(make_pressure_event(event_id_, PressureEventType::ProviderStale,
-                        0, now_ms, std::nullopt, po.name + " is stale", 0));
                     new_snap->warnings.push_back(po.name + " stale");
                 }
                 provider_marked_stale = true;
             }
 
-            auto it = domain_states_.find(obs.id);
-            if (it == domain_states_.end()) {
-                it = domain_states_.emplace(obs.id, DomainRuntimeState(pol->hysteresis, 16)).first;
-            }
-            DomainRuntimeState& st = it->second;
-            if (st.type == DomainType::Unknown) st.type = obs.type;
-            if (st.provider.empty()) st.provider = obs.provider;
-            if (st.native_resource_id.empty()) st.native_resource_id = obs.native_resource_id;
-
             const auto bit = bm.find(obs.id);
             const bool governed = bit != bm.end() && bit->second.hard_capacity != 0;
             Budget bud = governed ? bit->second : default_budget();
-            st.budget = bud;
-            st.governed = governed;
+
+            if (obs.validity == Validity::Failed || obs.validity == Validity::Unavailable) {
+                // The provider knows the domain but could not read it.  Its
+                // zeros are no measurement: read as one, they would report an
+                // idle domain and admit work.  What was known before is kept
+                // below; a domain never read before is UNKNOWN.
+                new_snap->partial_data = true;
+                unread_ids.insert(obs.id);
+                if (!before.contains(obs.id)) {
+                    DomainState ds;
+                    ds.id = obs.id;
+                    ds.type = obs.type;
+                    ds.provider = po.name;
+                    ds.native_resource_id = obs.native_resource_id;
+                    ds.budget = bud;
+                    ds.governed = governed;
+                    ds.confidence = obs.confidence == Confidence::Unknown ? Confidence::Unknown : Confidence::Low;
+                    ds.provenance = obs.provenance;
+                    ds.validity = obs.validity;
+                    ds.timestamp_ms = now_ms;
+                    domains.push_back(std::move(ds));
+                }
+                continue;
+            }
+
+            auto it = domain_states_.find(obs.id);
+            if (it == domain_states_.end()) {
+                it = domain_states_.emplace(obs.id, DomainRuntimeState(pol->hysteresis, 16)).first;
+                it->second.entered_level_at_ms = now_ms;
+            }
+            DomainRuntimeState& st = it->second;
 
             const std::uint64_t usable = governed ? bud.usable_capacity()
                                                   : (obs.usable_capacity.value_or(obs.total_capacity));
             const double util = utilization_for(obs.committed, usable);
 
             st.trend.add_sample(obs.committed, now_ms);
-            const TrendEstimate te = st.trend.estimate();
+            TrendEstimate te = st.trend.estimate();
+            if (te.samples < 2 && std::isfinite(obs.growth_bytes_per_s) && obs.growth_bytes_per_s != 0.0) {
+                // One sample has no slope of its own; the provider has measured one.
+                te.rate = obs.growth_bytes_per_s;
+                te.direction = te.rate > 0.0 ? TrendDirection::Rising : TrendDirection::Falling;
+                te.confidence = 0.5;
+            }
 
             const PressureLevel prev = st.hysteresis.current();
-            const PressureLevel raw = evaluate_level(util, prev, pol->thresholds);
+            PressureLevel raw = evaluate_level(util, prev, pol->thresholds);
+            if (bud.soft_capacity && obs.committed > *bud.soft_capacity &&
+                severity_rank(raw) < severity_rank(PressureLevel::Elevated)) {
+                raw = PressureLevel::Elevated;   // past the soft limit
+            }
             const PressureLevel resolved = st.hysteresis.update(raw, now_ms);
             if (resolved != prev) {
                 st.entered_level_at_ms = now_ms;
                 { std::lock_guard<std::mutex> sl(stats_mutex_); ++stats_.pressure_transitions; }
             }
-            st.peak_level_rank = std::max<uint64_t>(st.peak_level_rank,
-                static_cast<std::uint64_t>(std::max(0, severity_rank(resolved))));
+            const auto rank = static_cast<std::uint64_t>(std::max(0, severity_rank(resolved)));
+            // Back at NORMAL the episode is over, and its peak with it.
+            st.peak_level_rank = rank == 0 ? 0 : std::max(st.peak_level_rank, rank);
 
             const std::uint64_t available = usable > obs.committed ? usable - obs.committed : 0;
             const double free_fraction = usable > 0 ? static_cast<double>(available) / static_cast<double>(usable) : 0.0;
@@ -318,7 +398,6 @@ std::shared_ptr<const Snapshot> PressureRuntime::refresh(std::uint64_t now_ms) {
                 : 0.0;
             double growth_factor = 0.0;
             if (te.direction == TrendDirection::Rising) growth_factor = te.confidence;
-            else if (te.direction == TrendDirection::Falling) growth_factor = 0.2 * te.confidence;
 
             const PressureScore sc = score_domain(util, governed, free_fraction, reserve_deficit,
                 growth_factor, obs.allocation_failures, obs.confidence, obs.validity, pol->weights);
@@ -332,7 +411,7 @@ std::shared_ptr<const Snapshot> PressureRuntime::refresh(std::uint64_t now_ms) {
             ds.governed = governed;
             ds.total_capacity = governed ? bud.hard_capacity : obs.total_capacity;
             ds.usable_capacity = usable;
-            ds.reserved_bytes = governed ? bud.reserve_bytes() : obs.reserved.value_or(0);
+            ds.reserved_bytes = governed ? std::max(bud.reserve_bytes(), bud.minimum_free_reserve) : obs.reserved.value_or(0);
             ds.committed = obs.committed;
             ds.resident = obs.resident;
             ds.available = available;
@@ -370,125 +449,144 @@ std::shared_ptr<const Snapshot> PressureRuntime::refresh(std::uint64_t now_ms) {
         }
     }
 
-    auto prev_snap = current_snapshot();
-    if (prev_snap) {
-        for (const auto& pd : prev_snap->domains) {
-            if (observed_ids.find(pd.id) != observed_ids.end()) continue;
-            const auto hh = health.find(pd.provider);
-            const ProviderStatus ph = (hh == health.end()) ? ProviderStatus::Unavailable : hh->second;
-            if (ph == ProviderStatus::Failed || ph == ProviderStatus::Stale || ph == ProviderStatus::Unavailable) {
-                DomainState keeper = pd;
+    // Provider health: reported when it changes.
+    for (const auto& [name, status] : health) {
+        const auto was = prev_snap->provider_health.find(name);
+        const bool known = was != prev_snap->provider_health.end();
+        if (known && was->second == status) continue;
+        const std::string& error = provider_errors[name];
+        const std::string why = error.empty() ? std::string() : ": " + error;
+        switch (status) {
+            case ProviderStatus::Failed:      emit(PressureEventType::ProviderFailed, name + " failed" + why); break;
+            case ProviderStatus::Unavailable: emit(PressureEventType::ProviderFailed, name + " unavailable" + why); break;
+            case ProviderStatus::Stale:       emit(PressureEventType::ProviderStale, name + " is stale" + why); break;
+            case ProviderStatus::Healthy:
+            case ProviderStatus::Partial:
+                if (known && was->second != ProviderStatus::Healthy && was->second != ProviderStatus::Partial) {
+                    emit(PressureEventType::ProviderRecovered, name + " recovered");
+                }
+                break;
+        }
+    }
+
+    std::unordered_set<PressureDomainId, PressureDomainIdHash> retained_ids;
+    for (const auto& pd : prev_snap->domains) {
+        const bool unread = unread_ids.contains(pd.id);
+        if (observed_ids.contains(pd.id) && !unread) continue;
+        const auto hh = health.find(pd.provider);
+        const ProviderStatus ph = (hh == health.end()) ? ProviderStatus::Unavailable : hh->second;
+        if (unread || ph == ProviderStatus::Failed || ph == ProviderStatus::Stale || ph == ProviderStatus::Unavailable) {
+            DomainState keeper = pd;
+            keeper.previous_level = pd.level;
+            if (pd.level != PressureLevel::Unknown) {
                 keeper.validity = Validity::Stale;
                 keeper.confidence = Confidence::Low;
-                keeper.timestamp_ms = now_ms;
-                keeper.explanation += " [retained; provider " + pd.provider + " not fresh]";
-                new_snap->stale_data = true;
-                pending_events.push_back(make_pressure_event(event_id_, PressureEventType::ProviderStale,
-                    0, now_ms, pd.id, "retained stale: " + pd.provider, 0));
-                domains.push_back(std::move(keeper));
-            } else {
-                pending_events.push_back(make_pressure_event(event_id_, PressureEventType::DomainRemoved,
-                    0, now_ms, pd.id, "domain removed", 0));
-                domain_states_.erase(pd.id);
             }
+            keeper.timestamp_ms = now_ms;
+            new_snap->stale_data = true;
+            if (pd.validity == Validity::Valid || pd.validity == Validity::Partial) {
+                emit(PressureEventType::ProviderStale, "retained stale: " + pd.provider, &pd);
+            }
+            retained_ids.insert(pd.id);
+            domains.push_back(std::move(keeper));
+        } else {
+            emit(PressureEventType::DomainRemoved, "domain removed", &pd);
+            domain_states_.erase(pd.id);
         }
+    }
 
-        for (const auto& d : domains) {
-            if (!prev_snap->find_domain(d.id)) {
-                pending_events.push_back(make_pressure_event(event_id_, PressureEventType::DomainAdded,
-                    0, now_ms, d.id, "domain " + std::string(to_string(d.type)) + " added", 0));
-            }
-        }
+    for (const auto& d : domains) {
+        if (!before.contains(d.id)) emit(PressureEventType::DomainAdded, "domain " + std::string(to_string(d.type)) + " added", &d);
     }
 
     // Cross-tier response policy.
-    std::uint64_t accel_sev = 0, host_sev = 0;
+    std::uint32_t host_sev = 0;
     bool host_present = false;
     for (const auto& d : domains) {
-        const std::uint64_t r = static_cast<std::uint64_t>(std::max(0, severity_rank(d.level)));
-        if (is_accelerator(d.type)) accel_sev = std::max(accel_sev, r);
-        if (is_hostlike(d.type)) { host_present = true; host_sev = std::max(host_sev, r); }
+        // A host tier nobody could read is no place to demote to.
+        if (is_hostlike(d.type) && is_known_level(d.level)) { host_present = true; host_sev = std::max(host_sev, severity_of(d)); }
     }
-    (void)accel_sev;
-    for (auto& d : domains) {
-        d.responses = initial_actions(d.level);
+    std::vector<bool> infeasible(domains.size(), false);
+    for (std::size_t i = 0; i < domains.size(); ++i) {
+        DomainState& d = domains[i];
+        d.responses = actions_for(d.level, *pol);
         // Demotion is only safe when the host tier can actually accept the
         // displaced bytes.  If the host is at or above CRITICAL, drop the
         // demotion recommendation for any elevated accelerator (High, Critical,
         // or Exhausted) so we never suggest moving pressure into an equally-or
         // more-constrained tier.
-        if (is_accelerator(d.type) && severity_rank(d.level) >= severity_rank(PressureLevel::High)) {
-            if (!host_present || host_sev >= static_cast<std::uint64_t>(severity_rank(PressureLevel::Critical))) {
-                d.responses.erase(std::remove(d.responses.begin(), d.responses.end(), ResponseAction::RequestDemotion), d.responses.end());
-            }
+        if (is_accelerator(d.type) && severity_rank(d.level) >= severity_rank(PressureLevel::High) &&
+            (!host_present || host_sev >= static_cast<std::uint32_t>(severity_rank(PressureLevel::Critical)))) {
+            infeasible[i] = std::erase(d.responses, ResponseAction::RequestDemotion) > 0;
         }
         d.explanation = build_explanation(d);
+        if (d.level == PressureLevel::Unknown) d.explanation += " [" + d.provider + " could not read it]";
+        else if (retained_ids.contains(d.id)) d.explanation += " [retained; provider " + d.provider + " not fresh]";
     }
 
-    std::uint64_t agg_sev = 0;
+    // Aggregate: the highest level, and the weighted mean of the scores.
+    PressureLevel worst = PressureLevel::Unknown;
+    for (const auto& d : domains) if (severity_rank(d.level) > severity_rank(worst)) worst = d.level;
     double agg_score = 0.0, wsum = 0.0;
-    for (const auto& d : domains) {
-        const std::uint64_t r = static_cast<std::uint64_t>(std::max(0, severity_rank(d.level)));
-        agg_sev = std::max(agg_sev, r);
-        double rw = 1.0;
-        const auto rwi = pol->aggregate.role_weight.find(role_for(d.type));
-        if (rwi != pol->aggregate.role_weight.end()) rw = rwi->second;
-        agg_score += d.score * rw; wsum += rw;
+    for (std::size_t i = 0; i < domains.size(); ++i) {
+        const DomainState& d = domains[i];
+        double weight = 1.0;
+        if (pol->aggregate.consider_hierarchy) {
+            const auto rwi = pol->aggregate.role_weight.find(role_for(d.type));
+            if (rwi != pol->aggregate.role_weight.end()) weight = rwi->second;
+        }
+        if (d.level == worst && severity_rank(d.level) > 0) weight *= pol->aggregate.bottleneck_penalty;
+        if (d.available == 0 && severity_rank(d.level) >= severity_rank(PressureLevel::Critical)) weight *= pol->aggregate.reserve_exhaustion_penalty;
+        if (infeasible[i]) weight *= pol->aggregate.response_feasibility_penalty;
+        agg_score += d.score * weight; wsum += weight;
     }
-    if (domains.empty()) {
-        new_snap->aggregate_level = PressureLevel::Unknown;
-    } else if (agg_sev >= static_cast<std::uint64_t>(severity_rank(PressureLevel::Exhausted))) {
-        new_snap->aggregate_level = PressureLevel::Exhausted;
-    } else if (agg_sev >= static_cast<std::uint64_t>(severity_rank(PressureLevel::Critical))) {
-        new_snap->aggregate_level = PressureLevel::Critical;
-    } else if (agg_sev >= static_cast<std::uint64_t>(severity_rank(PressureLevel::High))) {
-        new_snap->aggregate_level = PressureLevel::High;
-    } else if (agg_sev >= static_cast<std::uint64_t>(severity_rank(PressureLevel::Elevated))) {
-        new_snap->aggregate_level = PressureLevel::Elevated;
-    } else {
-        new_snap->aggregate_level = PressureLevel::Normal;
-    }
-    new_snap->aggregate_score = wsum > 0.0 ? clamp01(agg_score / wsum) : 0.0;
+    new_snap->aggregate_level = worst;
+    // Weights may be as large as a double goes; a sum past that says nothing.
+    new_snap->aggregate_score = wsum > 0.0 && std::isfinite(agg_score) && std::isfinite(wsum) ? clamp01(agg_score / wsum) : 0.0;
     new_snap->aggregate_explanation = "aggregate driven by max-severity domain";
 
     new_snap->domains = std::move(domains);
     new_snap->provider_health = std::move(health);
-    new_snap->confidence = new_snap->partial_data ? Confidence::Medium : Confidence::High;
+    new_snap->confidence = new_snap->partial_data || new_snap->stale_data ? Confidence::Medium : Confidence::High;
     new_snap->provenance = Provenance::RuntimeRegistration;
 
-    const SnapshotDiff dd = prev_snap ? diff_snapshots(*prev_snap, *new_snap) : SnapshotDiff{};
-    const bool changed = dd.any();
-    if (changed) {
+    const SnapshotDiff dd = diff_snapshots(*prev_snap, *new_snap);
+    // A policy is replaced whole; its version number need not say so.
+    const bool policy_replaced = refreshed_policy_ && !(*refreshed_policy_ == *pol);
+    refreshed_policy_ = pol;
+    if (policy_replaced) emit(PressureEventType::PolicyChanged, "policy " + pol->name + " version " + std::to_string(pol->version));
+    for (const auto& hex : dd.budget_changed) {
+        const auto id = PressureDomainId::from_hex(hex);
+        if (const DomainState* d = id ? new_snap->find_domain(*id) : nullptr) {
+            emit(PressureEventType::BudgetChanged, "budget changed: hard=" + std::to_string(d->budget.hard_capacity), d);
+        }
+    }
+    for (const auto& id : dd.reserve_changed) {
+        if (const DomainState* d = new_snap->find_domain(id)) {
+            emit(PressureEventType::ReserveChanged, "reserves changed: " + std::to_string(d->budget.reserve_bytes()), d);
+        }
+    }
+    if (dd.any() || policy_replaced) {
         ++generation_;
         { std::lock_guard<std::mutex> sl(stats_mutex_); ++stats_.generation_changes; }
-        pending_events.push_back(make_pressure_event(event_id_, PressureEventType::GenerationChanged,
-            generation_, now_ms, std::nullopt, "generation " + std::to_string(generation_), 0));
+        emit(PressureEventType::GenerationChanged, "generation " + std::to_string(generation_));
     }
     new_snap->generation = generation_;
 
-    if (prev_snap) {
-        for (const auto& ds : new_snap->domains) {
-            const DomainState* pds = prev_snap->find_domain(ds.id);
-            if (!pds || ds.level == pds->level) continue;
-            const bool up = severity_rank(ds.level) > severity_rank(pds->level);
-            if (up) {
-                if (severity_rank(pds->level) <= severity_rank(PressureLevel::Normal)) {
-                    pending_events.push_back(make_pressure_event(event_id_, PressureEventType::PressureEntered,
-                        generation_, now_ms, ds.id, "entered " + std::string(to_string(ds.level)),
-                        static_cast<std::uint32_t>(std::max(0, severity_rank(ds.level)))));
-                } else {
-                    pending_events.push_back(make_pressure_event(event_id_, PressureEventType::PressureEscalated,
-                        generation_, now_ms, ds.id, "escalated to " + std::string(to_string(ds.level)),
-                        static_cast<std::uint32_t>(std::max(0, severity_rank(ds.level)))));
-                }
-            } else if (ds.level == PressureLevel::Normal) {
-                pending_events.push_back(make_pressure_event(event_id_, PressureEventType::PressureRecovered,
-                    generation_, now_ms, ds.id, "recovered to NORMAL", 0));
-            } else {
-                pending_events.push_back(make_pressure_event(event_id_, PressureEventType::PressureRelieved,
-                    generation_, now_ms, ds.id, "relieved to " + std::string(to_string(ds.level)),
-                    static_cast<std::uint32_t>(std::max(0, severity_rank(ds.level)))));
-            }
+    for (const auto& ds : new_snap->domains) {
+        const auto was = before.find(ds.id);
+        const int from = was == before.end() ? severity_rank(PressureLevel::Unknown) : severity_rank(was->second->level);
+        const int to = severity_rank(ds.level);
+        // Between NORMAL and UNKNOWN there is no pressure to enter or leave.
+        if (from == to || (from <= 0 && to <= 0)) continue;
+        if (from <= 0) {
+            emit(PressureEventType::PressureEntered, "entered " + std::string(to_string(ds.level)), &ds, severity_of(ds));
+        } else if (to > from) {
+            emit(PressureEventType::PressureEscalated, "escalated to " + std::string(to_string(ds.level)), &ds, severity_of(ds));
+        } else if (ds.level == PressureLevel::Normal) {
+            emit(PressureEventType::PressureRecovered, "recovered to NORMAL", &ds);
+        } else {
+            emit(PressureEventType::PressureRelieved, "relieved to " + std::string(to_string(ds.level)), &ds, severity_of(ds));
         }
     }
 
@@ -496,23 +594,25 @@ std::shared_ptr<const Snapshot> PressureRuntime::refresh(std::uint64_t now_ms) {
         for (const ResponseAction a : ds.responses) {
             if (a == ResponseAction::RequestReclaim) {
                 { std::lock_guard<std::mutex> sl(stats_mutex_); ++stats_.reclaim_requests; }
-                pending_events.push_back(make_pressure_event(event_id_, PressureEventType::ReclaimRequested,
-                    generation_, now_ms, ds.id, "reclaim requested", static_cast<std::uint32_t>(std::max(0, severity_rank(ds.level)))));
+                emit(PressureEventType::ReclaimRequested, "reclaim requested", &ds, severity_of(ds));
             } else if (a == ResponseAction::RequestDemotion) {
                 { std::lock_guard<std::mutex> sl(stats_mutex_); ++stats_.demotion_requests; }
-                pending_events.push_back(make_pressure_event(event_id_, PressureEventType::DemotionRequested,
-                    generation_, now_ms, ds.id, "demotion requested", static_cast<std::uint32_t>(std::max(0, severity_rank(ds.level)))));
+                emit(PressureEventType::DemotionRequested, "demotion requested", &ds, severity_of(ds));
             } else if (a == ResponseAction::ReduceAdmission || a == ResponseAction::RejectNewWork) {
                 { std::lock_guard<std::mutex> sl(stats_mutex_); ++stats_.backpressure_signals; }
-                pending_events.push_back(make_pressure_event(event_id_, PressureEventType::BackpressureIssued,
-                    generation_, now_ms, ds.id, "backpressure:" + std::string(to_string(a)),
-                    static_cast<std::uint32_t>(std::max(0, severity_rank(ds.level)))));
+                emit(PressureEventType::BackpressureIssued, "backpressure:" + std::string(to_string(a)), &ds, severity_of(ds));
             }
         }
     }
 
+    for (auto& e : pending_events) {
+        e.generation = generation_;
+        const char* name = to_string(e.type);
+        auto& classes = new_snap->events.classes;
+        if (std::find(classes.begin(), classes.end(), name) == classes.end()) classes.emplace_back(name);
+    }
     new_snap->events.count = static_cast<std::uint32_t>(pending_events.size());
-    new_snap->events.dropped = 0;
+    new_snap->events.dropped = static_cast<std::uint32_t>(std::min<std::uint64_t>(lost_events_.exchange(0), ~std::uint32_t{0}));
 
     {
         std::lock_guard<std::mutex> cl(current_mutex_);
@@ -533,6 +633,7 @@ std::shared_ptr<const Snapshot> PressureRuntime::refresh(std::uint64_t now_ms) {
     // a callback may call back into the runtime (set_policy, refresh, admit).
     rl.unlock();
 
+    std::uint64_t lost_total = 0;
     for (const auto& e : pending_events) {
         std::vector<std::shared_ptr<Subscription>> subs;
         {
@@ -543,50 +644,74 @@ std::shared_ptr<const Snapshot> PressureRuntime::refresh(std::uint64_t now_ms) {
                 [](const std::shared_ptr<Subscription>& s) { return !s || s->closed(); }), subscriptions_.end());
             subs = subscriptions_;
         }
-        for (auto& s : subs) { if (s && !s->closed()) s->push(e); }
+        for (auto& s : subs) {
+            std::uint64_t lost = 0;
+            s->push(e, &lost);
+            lost_total += lost;
+        }
+    }
+    if (lost_total != 0) {
+        lost_events_ += lost_total;
+        std::lock_guard<std::mutex> sl(stats_mutex_);
+        stats_.event_dropped += lost_total;
     }
 
     return new_snap;
 }
 
 // ---------------------------------------------------------------- queries ---
+// Counts the query and looks the domain up in the current snapshot, which
+// `snap` keeps alive.
+const DomainState* PressureRuntime::query(const PressureDomainId& id, std::shared_ptr<const Snapshot>& snap) const {
+    { std::lock_guard<std::mutex> sl(stats_mutex_); ++stats_.query_count; }
+    snap = current_snapshot();
+    return snap->find_domain(id);
+}
+
 AdmissionHint PressureRuntime::admit(const PressureDomainId& id, std::uint64_t bytes) const {
     AdmissionHint h;
     h.requested_bytes = bytes;
-    auto snap = current_snapshot();
-    if (!snap) { h.decision = AdmissionDecision::Reject; h.explanation = "no snapshot available"; return h; }
-    const DomainState* ds = snap->find_domain(id);
-    if (!ds) { h.decision = AdmissionDecision::Defer; h.explanation = "domain unknown"; return h; }
-    h.domain_level = ds->level;
-    h.safe_bytes = ds->available;
-    h.reserve_available = ds->available >= ds->budget.admission_headroom;
-
-    const std::uint64_t avail = ds->available;
-    switch (ds->level) {
-        case PressureLevel::Normal:
-            h.decision = (bytes <= avail) ? AdmissionDecision::Accept : AdmissionDecision::Defer;
-            h.explanation = "domain NORMAL; request " + std::to_string(bytes) + " vs available " + std::to_string(avail);
-            break;
-        case PressureLevel::Elevated:
-            h.decision = (bytes <= avail / 2) ? AdmissionDecision::AcceptWithCaution : AdmissionDecision::Defer;
-            h.explanation = "domain ELEVATED; only cautious admission";
-            break;
-        case PressureLevel::High:
-            h.decision = (bytes <= avail / 4) ? AdmissionDecision::AcceptWithCaution : AdmissionDecision::Defer;
-            h.explanation = "domain HIGH; defer unless the request is small and headroom exists";
-            break;
-        case PressureLevel::Critical:
-            h.decision = AdmissionDecision::Reject;
-            h.explanation = "domain CRITICAL; reject new work";
-            break;
-        case PressureLevel::Exhausted:
-            h.decision = AdmissionDecision::Reject;
-            h.explanation = "domain EXHAUSTED; reject new work";
-            break;
-        case PressureLevel::Unknown:
-            h.decision = AdmissionDecision::Defer;
-            h.explanation = "domain UNKNOWN; defer";
-            break;
+    std::shared_ptr<const Snapshot> snap;
+    const DomainState* ds = query(id, snap);
+    if (!ds) {
+        h.decision = AdmissionDecision::Defer;
+        h.explanation = "domain unknown";
+    } else {
+        h.domain_level = ds->level;
+        h.safe_bytes = admissible_bytes(*ds);
+        h.reserve_available = ds->available >= ds->budget.admission_headroom;
+        const bool fits = bytes <= h.safe_bytes;
+        switch (ds->level) {
+            case PressureLevel::Normal:
+                h.decision = fits ? AdmissionDecision::Accept : AdmissionDecision::Defer;
+                h.explanation = "domain NORMAL; request " + std::to_string(bytes) + " vs available " + std::to_string(ds->available);
+                break;
+            case PressureLevel::Elevated:
+                h.decision = fits ? AdmissionDecision::AcceptWithCaution : AdmissionDecision::Defer;
+                h.explanation = "domain ELEVATED; only cautious admission";
+                break;
+            case PressureLevel::High:
+                h.decision = fits ? AdmissionDecision::AcceptWithCaution : AdmissionDecision::Defer;
+                h.explanation = "domain HIGH; defer unless the request is small and headroom exists";
+                break;
+            case PressureLevel::Critical:
+                h.decision = AdmissionDecision::Reject;
+                h.explanation = "domain CRITICAL; reject new work";
+                break;
+            case PressureLevel::Exhausted:
+                h.decision = AdmissionDecision::Reject;
+                h.explanation = "domain EXHAUSTED; reject new work";
+                break;
+            case PressureLevel::Unknown:
+                h.decision = AdmissionDecision::Defer;
+                h.explanation = "domain UNKNOWN; defer";
+                break;
+        }
+        if (ds->validity == Validity::Stale) {
+            // The numbers were true once; nobody knows whether they still are.
+            if (h.decision == AdmissionDecision::Accept) h.decision = AdmissionDecision::AcceptWithCaution;
+            h.explanation += "; the data is stale";
+        }
     }
 
     std::lock_guard<std::mutex> sl(stats_mutex_);
@@ -600,9 +725,8 @@ AdmissionHint PressureRuntime::admit(const PressureDomainId& id, std::uint64_t b
 Backpressure PressureRuntime::backpressure(const PressureDomainId& id) const {
     Backpressure bp;
     bp.target = id;
-    auto snap = current_snapshot();
-    if (!snap) return bp;
-    const DomainState* ds = snap->find_domain(id);
+    std::shared_ptr<const Snapshot> snap;
+    const DomainState* ds = query(id, snap);
     if (!ds) return bp;
     bp.severity = ds->level;
     bp.confidence = ds->confidence;
@@ -612,7 +736,8 @@ Backpressure PressureRuntime::backpressure(const PressureDomainId& id) const {
     bp.target_role = role_for(ds->type);
     bp.reason = std::string(to_string(ds->type)) + " " + std::string(to_string(ds->level));
     bp.recommended_response = ds->responses.empty() ? ResponseAction::None : ds->responses.front();
-    bp.max_new_allocation = ds->governed ? (ds->available > 0 ? ds->available / 4 : 0) : (ds->available / 4);
+    // Nothing is safe to allocate where admit() refuses everything.
+    bp.max_new_allocation = admissible_bytes(*ds) > 0 ? ds->available / 4 : 0;
     bp.admission_reduction = (ds->level == PressureLevel::High) ? 0.5 :
                              (ds->level == PressureLevel::Critical) ? 0.8 :
                              (ds->level == PressureLevel::Exhausted) ? 1.0 : 0.0;
@@ -622,42 +747,37 @@ Backpressure PressureRuntime::backpressure(const PressureDomainId& id) const {
 DomainResponse PressureRuntime::response_for(const PressureDomainId& id) const {
     DomainResponse dr;
     dr.domain = id;
-    auto snap = current_snapshot();
-    if (!snap) return dr;
-    const DomainState* ds = snap->find_domain(id);
+    std::shared_ptr<const Snapshot> snap;
+    const DomainState* ds = query(id, snap);
     if (!ds) return dr;
     dr.level = ds->level;
     dr.actions = ds->responses;
     dr.explanation = ds->explanation;
     // The policy bounds how much relief a single request may ask for.
-    const auto pol = current_policy();
-    const std::uint64_t relief_cap = pol ? pol->max_relief_bytes : ~std::uint64_t{0};
+    const std::uint64_t relief_cap = current_policy()->max_relief_bytes;
     for (const ResponseAction a : ds->responses) {
-        if (a == ResponseAction::RequestReclaim) {
-            ReliefRequest r; r.kind = ReliefRequest::Kind::Reclaim;
-            r.domain = id; r.urgency = ds->level; r.generation = snap->generation;
-            r.target_bytes = std::min(relief_bytes_for(ds->level, ds->budget), relief_cap);
-            r.minimum_useful_relief = std::min<std::uint64_t>(r.target_bytes ? r.target_bytes / 2 : 0, std::max<std::uint64_t>(1, ds->committed / 2));
-            r.reason = "reclaim " + std::to_string(r.target_bytes) + " bytes";
-            dr.relief = r;
-        } else if (a == ResponseAction::RequestDemotion) {
-            ReliefRequest r; r.kind = ReliefRequest::Kind::Demotion;
-            r.domain = id; r.urgency = ds->level; r.generation = snap->generation;
-            r.target_bytes = std::min(relief_bytes_for(ds->level, ds->budget), relief_cap);
-            r.reason = "demote " + std::to_string(r.target_bytes) + " bytes";
-            r.preferred_tier = DomainType::PinnedHostMemory;
-            dr.relief = r;
-        }
+        if (a != ResponseAction::RequestReclaim && a != ResponseAction::RequestDemotion) continue;
+        const bool reclaim = a == ResponseAction::RequestReclaim;
+        ReliefRequest r;
+        r.kind = reclaim ? ReliefRequest::Kind::Reclaim : ReliefRequest::Kind::Demotion;
+        r.domain = id;
+        r.urgency = ds->level;
+        r.generation = snap->generation;
+        r.confidence = ds->confidence;
+        r.target_bytes = std::min(relief_bytes_for(r.kind, *ds), relief_cap);
+        r.minimum_useful_relief = r.target_bytes / 2;
+        r.reason = (reclaim ? "reclaim " : "demote ") + std::to_string(r.target_bytes) + " bytes";
+        if (!reclaim) r.preferred_tier = DomainType::PinnedHostMemory;
+        dr.requests.push_back(std::move(r));
     }
+    if (!dr.requests.empty()) dr.relief = dr.requests.front();
     return dr;
 }
 
 std::string PressureRuntime::explain(const PressureDomainId& id) const {
-    auto snap = current_snapshot();
-    if (!snap) return "no snapshot";
-    const DomainState* ds = snap->find_domain(id);
-    if (!ds) return "domain not present";
-    return ds->explanation;
+    std::shared_ptr<const Snapshot> snap;
+    const DomainState* ds = query(id, snap);
+    return ds ? ds->explanation : "domain not present";
 }
 
 } // namespace memory_pressure

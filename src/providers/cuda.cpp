@@ -56,12 +56,14 @@ HMODULE find_cudart() {
     for (const wchar_t* n : names) { HMODULE h = LoadLibraryW(n); if (h) return h; }
     // Search the NVIDIA CUDA toolkit installation directories.
     const std::filesystem::path base = L"C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA";
-    if (std::filesystem::exists(base)) {
+    std::error_code base_error;
+    if (std::filesystem::exists(base, base_error)) {
         // Gather candidate paths, preferring the highest toolkit version.
         std::vector<std::wstring> candidates;
         std::error_code ec;
         for (auto it = std::filesystem::directory_iterator(base, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
-            if (!it->is_directory()) continue;
+            std::error_code entry_error;
+            if (!it->is_directory(entry_error)) continue;
             // "bin\\x64" needs the doubled backslash: "\x64" is the letter 'd'.
             for (const auto& sub : { L"bin", L"bin\\x64" }) {
                 auto bin = it->path() / sub;
@@ -74,12 +76,13 @@ HMODULE find_cudart() {
                 }
             }
         }
-        // Prefer the highest-version DLL (larger numeric part).
+        // Prefer the highest-version DLL.  Up to CUDA 11 the name also holds the
+        // minor version: cudart64_110.dll is 11.0, cudart64_13.dll is 13.
         auto version_of = [](const std::wstring& p) -> int {
             size_t s = p.find(L"cudart64_"); if (s == std::wstring::npos) return 0;
             size_t e = p.find(L".dll", s); if (e == std::wstring::npos) e = p.size();
             std::wstring num = p.substr(s + 9, e - (s + 9));
-            try { return std::stoi(num); } catch (...) { return 0; }
+            try { const int n = std::stoi(num); return n >= 80 ? n / 10 : n; } catch (...) { return 0; }
         };
         std::stable_sort(candidates.begin(), candidates.end(), [&](const std::wstring& a, const std::wstring& b) {
             return version_of(a) > version_of(b);
@@ -120,12 +123,16 @@ struct CudaDeviceProvider::Impl {
 CudaDeviceProvider::CudaDeviceProvider(bool enable_probes)
     : impl_(std::make_unique<Impl>()) {
     impl_->probes_enabled = enable_probes;
+#ifdef MEMORY_PRESSURE_DISABLE_CUDA
+    return;   // built with MEMORY_PRESSURE_ENABLE_CUDA=OFF
+#else
 
     // Runtime API first (authoritative memory).
 #ifdef _WIN32
     impl_->cudart = find_cudart();
 #else
-    impl_->cudart = dlopen("libcudart.so.12", RTLD_NOW | RTLD_GLOBAL);
+    impl_->cudart = dlopen("libcudart.so.13", RTLD_NOW | RTLD_GLOBAL);
+    if (!impl_->cudart) impl_->cudart = dlopen("libcudart.so.12", RTLD_NOW | RTLD_GLOBAL);
     if (!impl_->cudart) impl_->cudart = dlopen("libcudart.so", RTLD_NOW | RTLD_GLOBAL);
 #endif
     if (impl_->cudart) {
@@ -162,6 +169,7 @@ CudaDeviceProvider::CudaDeviceProvider(bool enable_probes)
         impl_->cuda_available = true;
     }
     impl_->loaded = impl_->cuda_available;
+#endif
 }
 
 CudaDeviceProvider::~CudaDeviceProvider() {

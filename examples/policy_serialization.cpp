@@ -7,8 +7,9 @@ int main() {
     p.version = 3; p.name = "example";
     std::string json = json_dump(policy_to_json(p));
     std::cout << "policy json: " << json << std::endl;
-    auto back = policy_from_json(json_parse(json).value());
+    const auto parsed = json_parse(json);
+    const auto back = parsed ? policy_from_json(*parsed) : std::nullopt;
     if (back) std::cout << "round-trip version=" << back->version << " name=" << back->name << std::endl;
     else std::cout << "round-trip failed" << std::endl;
-    return 0;
+    return back && *back == p ? 0 : 1;
 }

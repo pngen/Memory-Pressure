@@ -117,8 +117,8 @@ both the budget and a `governed` flag. See BUDGETS.md.
 - Governed: `total_capacity` = the governed hard capacity; `usable_capacity`
   = capacity after reserves; `utilization` = `committed / usable_capacity`.
 - Ungoverned: `total_capacity` = provider-reported total; `usable_capacity`
-  = provider-reported usable (or total); `utilization` is 0 when usable
-  capacity is 0.
+  = provider-reported usable (or total); `utilization` is 1 when usable
+  capacity is 0 and something is committed.
 
 ### Interpretation fields
 
